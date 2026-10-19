@@ -15,6 +15,7 @@ import (
 	request "github.com/openabstractions/abstraction-download/go/abstraction/download/request"
 	downloadarchive "github.com/openabstractions/abstraction-download/go/archive"
 	"github.com/openabstractions/abstraction-download/go/netcost"
+	identity "github.com/openabstractions/abstraction-identity"
 	job "github.com/openabstractions/abstraction-job/go"
 	"github.com/openabstractions/abstraction-job/go/acceptanceprovider"
 	"github.com/openabstractions/abstraction-resource/go/wake"
@@ -73,6 +74,17 @@ type CredentialChecker interface {
 	CheckCredential(ctx context.Context, scope, name, host string) error
 }
 
+// QuietCredentialChecker is an optional part of a CredentialApplier: Check on
+// each route, deciding the use asking nobody, as execution applies (DL-K4,
+// abstraction-rights RIGHTS-R23). A job reuses bytes another job fetched with
+// a credential only while it allows the job's own source [DL-R54]; a rule
+// removed since admission refuses not_permitted and raises no question.
+type QuietCredentialChecker interface {
+	CheckCredentialQuietly(ctx context.Context, scope, name, host string) error
+	CheckSubjectCredentialQuietly(ctx context.Context, subject acceptanceprovider.AuthenticatedSubject, name, host string) error
+	CheckScopedSubjectCredentialQuietly(ctx context.Context, subject acceptanceprovider.AuthenticatedSubject, name, host string) error
+}
+
 // SubjectCredentialChecker is CredentialChecker for a bound subject. A
 // not_permitted refusal may also carry a PendingQuestions() []string method
 // listing the first-use questions its decision raised or joined that are
@@ -125,6 +137,42 @@ type HTTPExecution struct {
 	// checks none.
 	Archive         download.DownloadArchive
 	CheckWriteSpace func(folder string, additional int64) error
+	// SpaceAboveFloor reports the bytes the volume holding folder has above
+	// the disk's floor (DL-R45). The adaptive job pool falls back to its
+	// least size near the floor [DL-R58]. Nil never does.
+	SpaceAboveFloor func(folder string) (int64, bool)
+	// AccountKeys gives the archive key of a job owner's account, which tags
+	// the credential bounds the archive keeps [DL-R54]. Nil uses the
+	// runtime's own account key (download.LocalAccountKey); the machine
+	// service supplies one key per account.
+	AccountKeys func(owner identity.Subject) ([]byte, bool)
+	// Classes are the scheduling classes the runtime sets for accepted work:
+	// the Panel's "Download now" and OA's own background work [DL-R46]. Nil
+	// uses each record's own schedule@1.
+	Classes *download.Classes
+	// Live is each download's live rate, ETA and the word naming what holds
+	// it, which observation reports [DL-R59, DL-R60]. Nil keeps them in the
+	// runner, and observation reports only the words records carry.
+	Live *download.LiveDownloads
+	// Raises keeps the person's raises until their records carry them
+	// (DL-O3). Nil refuses a raise as unavailable.
+	Raises *download.Raises
+	// AppTitle is the applications directory's display title for a
+	// program, for the download operator's rows (DL-O2). Nil names each
+	// program by its file's base name.
+	AppTitle func(program string) (string, bool)
+	// Proven learns of each file the service proved against a SHA-256 and
+	// delivered, with the app that submitted it [DL-R51]. It must return at
+	// once. Nil tells nobody.
+	Proven func(download.ProvenDelivery)
+	// OwnRequest reports that a job owner, the account and program the
+	// provider authenticated, is one of OA's own programs, whose requests
+	// OA builds and orders by each source's measured rate [DL-R56]. Nil
+	// orders none.
+	OwnRequest func(account, program string) bool
+	// ClassifyModelMember is the runtime's trusted model-member lookup for
+	// archive-first execution and chosen write-back [DL-R61].
+	ClassifyModelMember func(context.Context, string, download.Artifact) (download.ModelArchiveMember, error)
 }
 
 // network is this execution's cost source, or nil when it has none.
@@ -141,6 +189,13 @@ func (e HTTPExecution) network() netcost.Source {
 }
 
 func (HTTPExecution) Profile() string { return "download-http-request-v1" }
+
+var _ acceptanceprovider.PauseHonourer = HTTPExecution{}
+
+// HonoursPause declares the download kind pausable: the runner stops a
+// transfer on pause intent, keeps its partial and checkpoint, and resumes from
+// them on run intent (JOB-I8, JOB-A21).
+func (HTTPExecution) HonoursPause(kind string) bool { return kind == download.Kind }
 
 var credentialName = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
 
@@ -240,6 +295,8 @@ func prepareRequest(scope, id, kind string, raw []byte, route string, network bo
 				return nil, nil, errors.New("invalid credential reference")
 			}
 			prepared.Attrs = map[string]string{download.CredentialAttr: source.Credential, download.CredentialScopeAttr: scope}
+			// Recovery compares the prepared bytes with the accepted journal.
+			// The original route is encoded by a named credential without this key.
 			if route == ScopedCredentialGuarantee {
 				prepared.Attrs[download.CredentialRouteAttr] = route
 			}
@@ -301,7 +358,7 @@ func (e HTTPExecution) serveWithLookup(ctx context.Context, store job.Store, loo
 	}
 	network, stop := servedNetwork(ctx, open)
 	defer stop()
-	return serveExecutionArchived(ctx, store, e.OnError, nil, httpTerminal, e.Credentials, network, lookup, e.Archive, e.CheckWriteSpace)
+	return serveExecutionArchived(ctx, store, e.OnError, nil, httpTerminal, e.Credentials, network, lookup, e.Archive, e.Classes, e.Live, e.Raises, e.Proven, e.OwnRequest, e.ClassifyModelMember, e.AccountKeys, e.SpaceAboveFloor, e.CheckWriteSpace)
 }
 
 func (e HTTPExecution) ServeWithSubjectLookup(ctx context.Context, store job.Store, lookup acceptanceprovider.SubjectLookup) error {
@@ -332,14 +389,15 @@ func serveExecutionWith(ctx context.Context, store job.Store, onError func(error
 }
 
 func serveExecutionWithLookup(ctx context.Context, store job.Store, onError func(error), delegates []download.Delegator, terminal func(error) bool, applier CredentialApplier, network netcost.Source, lookup acceptanceprovider.SubjectLookup) error {
-	return serveExecutionArchived(ctx, store, onError, delegates, terminal, applier, network, lookup, nil)
+	return serveExecutionArchived(ctx, store, onError, delegates, terminal, applier, network, lookup, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 }
 
-func serveExecutionArchived(ctx context.Context, store job.Store, onError func(error), delegates []download.Delegator, terminal func(error) bool, applier CredentialApplier, network netcost.Source, lookup acceptanceprovider.SubjectLookup, archive download.DownloadArchive, space ...func(string, int64) error) error {
+func serveExecutionArchived(ctx context.Context, store job.Store, onError func(error), delegates []download.Delegator, terminal func(error) bool, applier CredentialApplier, network netcost.Source, lookup acceptanceprovider.SubjectLookup, archive download.DownloadArchive, classes *download.Classes, live *download.LiveDownloads, raises *download.Raises, proven func(download.ProvenDelivery), own func(account, program string) bool, modelMember func(context.Context, string, download.Artifact) (download.ModelArchiveMember, error), keys func(identity.Subject) ([]byte, bool), above func(string) (int64, bool), space ...func(string, int64) error) error {
 	runner := download.NewRunner(store, "service-"+job.NewID())
 	if len(space) != 0 {
 		runner.CheckWriteSpace = space[0]
 	}
+	runner.SpaceAboveFloor = above
 	// Served work always needs its retained owner. A missing/legacy journal
 	// holds no wake; it never substitutes this runtime's principal.
 	runner.Wake = operationWake{lookup: lookup}
@@ -370,21 +428,62 @@ func serveExecutionArchived(ctx context.Context, store job.Store, onError func(e
 	}
 	runner.Network = network
 	runner.Archive = attributed(archive, lookup)
+	// Classes the runtime set go ahead of each record's own, and the app
+	// that submitted each job is the authenticated owner the provider kept
+	// [DL-R46, DL-R47].
+	runner.Classes = classes
+	runner.Live = live
+	runner.Raises = raises
+	// A full raise store forgets jobs that ended or are gone (DL-O3).
+	raises.SetLive(func(id string) bool {
+		rec, err := store.Load(id)
+		return err == nil && !rec.State.Terminal()
+	})
+	runner.AppOf = appOf(lookup)
+	// A host's 429 holds one credential of one account: the account of the
+	// job owner the provider authenticated [DL-R53].
+	runner.AccountOf = accountOf(lookup)
+	// A job takes another job's proven bytes when the provider authenticated
+	// the same owner for both, or when it meets their provenance, a
+	// credential bound through the applier's Check at that moment [DL-R54].
+	runner.OwnerOf = ownerOf(lookup)
+	// The archive's credential bounds name the fetching account by a tag
+	// under that account's key [DL-R54].
+	runner.AccountKey = keys
+	if keys == nil {
+		runner.AccountKey = download.LocalAccountKey
+	}
+	runner.CheckCredential = reuseCheck(ctx, applier, lookup)
+	runner.Proven = proven
+	// A request one of OA's own programs submitted is one OA built: its
+	// sources go by measured rate and health, and the archive after them
+	// when it is clearly slower [DL-R56].
+	runner.OrdersSources = ordersSources(lookup, own)
+	runner.ClassifyModelMember = modelMember
+	// The scheduler's notes, such as an app's fifth interactive job read as
+	// normal, go to the service's log [DL-R52].
+	if onError != nil {
+		runner.Logf = func(format string, args ...any) { onError(fmt.Errorf(format, args...)) }
+	}
 	configureRunner(runner)
 	defer runner.Close()
-	watch := job.Watch(store, download.Kind)
-	defer watch.Close()
 	// A cost change is a reason to sweep: work waiting for an unmetered path
 	// is adopted on the notice that ends the wait [DL-N4].
 	costChanged := make(chan struct{}, 1)
 	if network != nil {
+		previous := network.Cost()
 		costs := network.Watch()
 		defer costs.Close()
 		go func() {
 			for {
-				if _, err := costs.Next(ctx); err != nil {
+				cost, err := costs.Next(ctx)
+				if err != nil {
 					return
 				}
+				if cost == previous {
+					continue
+				}
+				previous = cost
 				select {
 				case costChanged <- struct{}{}:
 				default:
@@ -392,24 +491,7 @@ func serveExecutionArchived(ctx context.Context, store job.Store, onError func(e
 			}
 		}()
 	}
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-	for ctx.Err() == nil {
-		_, _, _, _, problems := Pass(ctx, runner)
-		for _, err := range problems {
-			if onError != nil {
-				onError(fmt.Errorf("download execution: %w", err))
-			}
-		}
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-watch.Changes():
-		case <-costChanged:
-		case <-ticker.C:
-		}
-	}
-	return nil
+	return followExecution(ctx, runner, costChanged, onError)
 }
 
 type noExecutionCredentials struct{}
@@ -549,4 +631,112 @@ func attributed(kept download.DownloadArchive, lookup acceptanceprovider.Subject
 		return subject.Program
 	}
 	return service
+}
+
+// appOf names, for fairness between apps, the program that submitted each
+// operation: the job owner the provider authenticated [DL-R47]. An operation
+// with no authenticated subject is named by nothing and shares one turn with
+// every other such operation.
+func appOf(lookup acceptanceprovider.SubjectLookup) func(string) string {
+	if lookup == nil {
+		return nil
+	}
+	return func(operation string) string {
+		subject, found, err := lookup(operation, "")
+		if err != nil || !found || subject == nil {
+			return ""
+		}
+		return subject.Program
+	}
+}
+
+// accountOf names the account of the job owner the provider authenticated
+// for each operation, the account whose credentials the job's requests
+// carry [DL-R53]. An operation with no authenticated subject names none.
+func accountOf(lookup acceptanceprovider.SubjectLookup) func(string) string {
+	if lookup == nil {
+		return nil
+	}
+	return func(operation string) string {
+		subject, found, err := lookup(operation, "")
+		if err != nil || !found || subject == nil {
+			return ""
+		}
+		return subject.Account
+	}
+}
+
+// ownerOf names each operation's owner, the program and account the provider
+// authenticated, for DL-R54's rule 1 and its account bound. An operation with
+// no authenticated subject has no owner.
+func ownerOf(lookup acceptanceprovider.SubjectLookup) func(string) identity.Subject {
+	if lookup == nil {
+		return nil
+	}
+	return func(operation string) identity.Subject {
+		subject, found, err := lookup(operation, "")
+		if err != nil || !found || subject == nil {
+			return identity.Subject{}
+		}
+		return identity.Subject{AccountKind: subject.AccountKind, Account: subject.Account, Program: subject.Program}
+	}
+}
+
+// reuseCheck asks the applier's quiet Check, through the route the asking
+// job's own source names, whether that job may apply its credential to host
+// now. A job takes bytes another job fetched with a credential only while
+// this allows it, and the check raises no question [DL-R54, DL-K4]. A
+// service with no applier, or one without a quiet check, allows no reuse of
+// credentialed bytes.
+func reuseCheck(ctx context.Context, applier CredentialApplier, lookup acceptanceprovider.SubjectLookup) func(string, download.Source, string) error {
+	return func(operation string, src download.Source, host string) error {
+		name, scope := src.Attrs[download.CredentialAttr], src.Attrs[download.CredentialScopeAttr]
+		unavailable := download.CredentialRefusal(name, "unavailable")
+		quiet, ok := applier.(QuietCredentialChecker)
+		if applier == nil || !ok || name == "" || scope == "" || operation == "" {
+			return unavailable
+		}
+		route, err := download.CredentialRoute(src)
+		if err != nil {
+			return err
+		}
+		cctx, cancel := context.WithTimeout(ctx, admissionCheckBudget)
+		defer cancel()
+		if route == ScopedCredentialGuarantee {
+			if !scopedCredentialsAvailable(applier) || lookup == nil {
+				return unavailable
+			}
+			subject, found, err := lookup(operation, scope)
+			if err != nil || !found || subject == nil {
+				return unavailable
+			}
+			return quiet.CheckScopedSubjectCredentialQuietly(cctx, *subject, name, host)
+		}
+		if lookup != nil {
+			subject, found, err := lookup(operation, scope)
+			if err != nil || !found {
+				return unavailable
+			}
+			if subject != nil {
+				return quiet.CheckSubjectCredentialQuietly(cctx, *subject, name, host)
+			}
+		}
+		return quiet.CheckCredentialQuietly(cctx, scope, name, host)
+	}
+}
+
+// ordersSources reports, for each operation, that one of OA's own programs
+// submitted it: the owner the provider authenticated [DL-R56]. An operation
+// with no authenticated owner is an app's.
+func ordersSources(lookup acceptanceprovider.SubjectLookup, own func(account, program string) bool) func(string) bool {
+	if lookup == nil || own == nil {
+		return nil
+	}
+	return func(operation string) bool {
+		subject, found, err := lookup(operation, "")
+		if err != nil || !found || subject == nil || subject.Program == "" {
+			return false
+		}
+		return own(subject.Account, subject.Program)
+	}
 }

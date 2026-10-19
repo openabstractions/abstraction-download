@@ -57,7 +57,7 @@ func TestCredentialAdmissionNamesPendingQuestions(t *testing.T) {
 			{[]string{"q-1", strings.Repeat("x", 1000), "q-3"}, "credential:not_permitted:hf rights:question_pending:q-1"},
 		} {
 			e := HTTPExecution{Credentials: questionsChecker{scopedTestApplier: newScopedApplier(binding), pending: row.pending}}
-			outcome, reason := e.CheckSubjectAdmission(binding, download.Kind, spec, []string{route})
+			outcome, reason := e.CheckSubjectAdmission(context.Background(), binding, download.Kind, spec, []string{route})
 			if outcome.String() != "forbidden" || reason != row.want {
 				t.Fatalf("%s %v: %s %q, want forbidden %q", route, row.pending, outcome, reason, row.want)
 			}

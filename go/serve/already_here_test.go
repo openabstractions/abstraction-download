@@ -42,7 +42,7 @@ func TestServiceReusesBytesItAlreadyProved(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testWait(t))
 	defer cancel()
 	done := make(chan error, 1)
 	go func() { done <- p.Execute(ctx) }()

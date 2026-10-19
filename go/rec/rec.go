@@ -143,6 +143,8 @@ func esc(out []byte, s string) []byte {
 
 var FailureNames = []string{"abstraction.download/failure@1", "abstraction.download/failure@2"}
 
+const ArchiveFolderSetting = "download.archive_folder"
+
 // Cause appears only under failure@2. When a writer knows it, it is a member of
 // abstraction.job FailureCause other than result_lost. credential is a named
 // credential the service could not apply; the error names the applier outcome

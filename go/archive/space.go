@@ -113,3 +113,12 @@ func Usage() (listed int64, written map[string]int64) {
 	}
 	return listed, written
 }
+
+// UseVolumeSpace replaces how the archive reads its volume's free and total
+// bytes, and returns the restore. Tests of the runtime use it to run a
+// disposable archive on a disk below the reserve.
+func UseVolumeSpace(read func(folder string) (free, total int64, err error)) (restore func()) {
+	saved := volumeSpace
+	volumeSpace = read
+	return func() { volumeSpace = saved }
+}

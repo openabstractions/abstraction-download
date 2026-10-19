@@ -771,9 +771,10 @@ func (r *Runner) Delegate(ctx context.Context, id string) error {
 	if cp.VerifiedPrefix > 0 {
 		requires = append(append([]string{}, requires...), string(CapResume))
 	}
-	// Bytes this store has already proven are a local copy, and a delegate
+	// Bytes this store has already proven, and this job may take [DL-R54],
+	// are a local copy, and a delegate
 	// would fetch them again from the network and hand them back across a share.
-	if len(proven(r.Store, spec.Artifact.Digest, id)) > 0 {
+	if len(r.provenFor(rec, spec)) > 0 {
 		r.Store.Release(id, epoch)
 		return ErrNoDelegator
 	}
@@ -795,6 +796,9 @@ func (r *Runner) Delegate(ctx context.Context, id string) error {
 
 	var refused []Refusal
 	for _, src := range spec.Sources {
+		if _, hint := storeHint(src); hint {
+			continue
+		}
 		// A delegate opens the socket in a process this policy cannot reach
 		// into, so the question is asked before it is handed the work.
 		if r.Reach.check(src.Locator) != nil {
@@ -837,7 +841,7 @@ func (r *Runner) Delegate(ctx context.Context, id string) error {
 			if _, err := r.Store.Update(id, epoch, func(rr *job.Record) error {
 				rr.Delegation = &job.Delegation{System: d.System(), ExternalID: id}
 				rr.State = job.StateRunning
-				return nil
+				return strictestProvenance(rr)
 			}); err != nil {
 				r.Store.Release(id, epoch)
 				return err
@@ -899,7 +903,10 @@ func (r *Runner) Delegate(ctx context.Context, id string) error {
 		_, err = r.Store.Update(id, epoch, func(rr *job.Record) error {
 			rr.Delegation = &job.Delegation{System: d.System(), ExternalID: extID}
 			rr.State = job.StateRunning
-			return nil
+			// A delegate may fetch from any source, with the credential each
+			// names, so the bytes it delivers take every source's bound
+			// [DL-R54].
+			return strictestProvenance(rr)
 		})
 		if err != nil {
 			// The handle could not be recorded, so nothing will ever find this
@@ -1384,6 +1391,9 @@ func (r *Runner) Reconcile(ctx context.Context, id string) error {
 			rr.State = job.StateTransferred
 			clearFailure(rr)
 			rr.Delegation.Delivered = true
+			if err := strictestProvenance(rr); err != nil {
+				return err
+			}
 			return setCheckpoint(rr, Checkpoint{VerifiedPrefix: total})
 		})
 		return err
@@ -1417,6 +1427,11 @@ func (r *Runner) restarted(ctx context.Context, rec *job.Record, d Delegator, pr
 	if _, uerr := r.Store.Update(rec.ID, epoch, func(rr *job.Record) error {
 		rr.Delegation = nil
 		rr.State = job.StatePending
+		// The bytes the delegate left for a local resume may come from any
+		// source [DL-R54].
+		if perr := strictestProvenance(rr); perr != nil {
+			return perr
+		}
 		return setFailure(rr, err)
 	}); uerr != nil {
 		r.Store.Release(rec.ID, epoch)

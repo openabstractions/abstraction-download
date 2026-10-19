@@ -335,7 +335,10 @@ func refused(status int) bool {
 // StatusError is an HTTP status that ended an attempt. A status on the refused
 // list unwraps to ErrRefused and is permanent; every other status is not now.
 type StatusError struct {
-	Code    int
+	Code int
+	// RetryAt is the time a 429 or 503 asked, with Retry-After, that nothing
+	// be sent to the host before. Zero when it asked for none [DL-R49].
+	RetryAt time.Time
 	text    string
 	refused bool
 }
@@ -381,7 +384,14 @@ func statusError(locator string, resp *http.Response) error {
 	if refused(resp.StatusCode) {
 		return answered(locator, resp)
 	}
-	return &StatusError{Code: resp.StatusCode, text: fmt.Sprintf("download: %s: %s", locator, resp.Status)}
+	e := &StatusError{Code: resp.StatusCode, text: fmt.Sprintf("download: %s: %s", locator, resp.Status)}
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
+		if at, ok := retryAfter(resp.Header.Get("Retry-After"), time.Now()); ok {
+			e.RetryAt = at
+			e.text += fmt.Sprintf("; server asked to wait %s", max(time.Until(at).Round(time.Second), time.Second))
+		}
+	}
+	return e
 }
 
 func (h HTTP) FetchRange(ctx context.Context, req RangeRequest) error {
@@ -464,8 +474,13 @@ func sizeFromContentRange(header string) int64 {
 
 func copyRange(ctx context.Context, req RangeRequest, body io.Reader) error {
 	want := req.Range.End - req.Range.Start
-	w := &rangeWriter{out: req.Out, at: req.Range.Start, end: req.Range.End, beat: req.Beat, landed: req.Landed}
+	w := &rangeWriter{out: req.Out, at: req.Range.Start, end: req.Range.End, beat: req.Beat, landed: req.Landed, cut: req.Cut}
 	n, err := copyWithContext(ctx, w, io.LimitReader(body, want))
+	if errors.Is(err, errRangeCut) && w.at == req.Cut.End() {
+		// The owner gave the rest of this range to another connection, and
+		// every byte up to its new end arrived [DL-R55].
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -494,19 +509,37 @@ type rangeWriter struct {
 	end    int64
 	beat   func()
 	landed func(int64)
+	// cut, when set, is an end the owner may move earlier while bytes
+	// arrive. Its lock is held across each write, so a split never lands
+	// behind bytes already written [DL-R55].
+	cut *RangeCut
 }
 
 func (s *rangeWriter) Write(p []byte) (int, error) {
 	if s.at+int64(len(p)) > s.end {
 		return 0, fmt.Errorf("%w: %d bytes at %d reach past %d", ErrOverrun, len(p), s.at, s.end)
 	}
+	var cutShort bool
+	if s.cut != nil {
+		s.cut.mu.Lock()
+		if left := s.cut.end - s.at; int64(len(p)) > left {
+			p, cutShort = p[:max(0, left)], true
+		}
+	}
 	n, err := s.out.WriteAt(p, s.at)
 	s.at += int64(n)
+	if s.cut != nil {
+		s.cut.at = s.at
+		s.cut.mu.Unlock()
+	}
 	if n > 0 && s.landed != nil {
 		s.landed(s.at)
 	}
 	if s.beat != nil {
 		s.beat()
+	}
+	if err == nil && cutShort {
+		err = errRangeCut
 	}
 	return n, err
 }

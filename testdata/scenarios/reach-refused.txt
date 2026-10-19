@@ -18,4 +18,4 @@ state A
 # expect 3: done=0 err=set ... [DL-E1]
 # expect 4: ok A
 # expect 6: ok state=transferred ...
-# expect 6: content=abstraction.job/base@1 ... [DL-E16]
+# expect 6: content=abstraction.job/base@1,abstraction.download/provenance@1 ... [DL-E16]

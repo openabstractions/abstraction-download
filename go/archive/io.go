@@ -237,6 +237,8 @@ type queued struct {
 	sha, pending, source, app string
 	at                        time.Time
 	held                      int64
+	chosen                    *chosenCopy
+	choiceKey                 string
 }
 
 func queueDir() (string, error) {
@@ -263,6 +265,12 @@ func readQueue(queue string) []queued {
 	var items []queued
 	for _, entry := range entries {
 		name := entry.Name()
+		if key, ok := strings.CutSuffix(name, chosenSuffix); ok {
+			if item, err := readChosen(queue, key); err == nil {
+				items = append(items, item)
+			}
+			continue
+		}
 		sha := strings.TrimSuffix(name, ".source")
 		if !validSHA256Hex(sha) {
 			continue
@@ -303,6 +311,7 @@ func removeQueued(queue string, item queued) {
 	os.Remove(item.pending)
 	os.Remove(filepath.Join(queue, item.sha+".app"))
 	os.Remove(filepath.Join(queue, item.sha+".at"))
+	os.Remove(filepath.Join(queue, item.sha+queueBoundSuffix))
 }
 
 // pruneQueue applies the age and size limits and returns what stays.
@@ -310,7 +319,7 @@ func pruneQueue(queue string, items []queued) []queued {
 	var kept []queued
 	var held int64
 	for _, item := range items {
-		if time.Since(item.at) > queueMaxAge {
+		if item.chosen == nil && time.Since(item.at) > queueMaxAge {
 			dropQueued(queue, item, "it waited longer than a week")
 			continue
 		}

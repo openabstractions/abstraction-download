@@ -13,9 +13,11 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/openabstractions/abstraction-download/go/internal/sinkcheck"
 	job "github.com/openabstractions/abstraction-job/go"
 )
 
@@ -39,6 +41,70 @@ func newRunner(t *testing.T) (*Runner, job.Store, string) {
 	r := NewRunner(store, "test-runner")
 	r.PersistEvery = 4096 // exercise the persist path in small tests
 	return r, store, root
+}
+
+type observingSinkUpdate struct {
+	job.Store
+	job.Scratch
+	updated *atomic.Bool
+}
+
+func (s observingSinkUpdate) Update(id string, epoch int64, change func(*job.Record) error) (*job.Record, error) {
+	record, err := s.Store.Update(id, epoch, change)
+	if err == nil {
+		s.updated.Store(true)
+	}
+	return record, err
+}
+
+func TestFirstSinkCheckFollowsTheRecordWrite(t *testing.T) {
+	r, store, root := newRunner(t)
+	source := filepath.Join(root, "source.bin")
+	const partialName, finalName = "retained.part", "retained.bin"
+	if err := os.WriteFile(source, []byte("new fixture bytes"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{partialName, finalName} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte(name), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	id, err := Submit(store, Spec{Sources: []Source{{Scheme: "file", Locator: source}},
+		Sink: Sink{Partial: partialName, Final: finalName}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := store.Claim(id, r.Owner, r.LeaseTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	epoch := rec.Lease.Epoch
+	rec, err = store.Update(id, epoch, func(rr *job.Record) error {
+		rr.Error = "failure from the previous attempt"
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var updated atomic.Bool
+	r.Store = observingSinkUpdate{Store: store, Scratch: store.(job.Scratch), updated: &updated}
+	unavailable := errors.New("fixture migration origin unavailable")
+	checks := 0
+	ctx := sinkcheck.WithLegacySinkCheck(t.Context(), func(context.Context, string, string, string) (bool, error) {
+		checks++
+		if !updated.Load() {
+			return true, nil
+		}
+		return false, unavailable
+	})
+	if err := r.run(ctx, rec, epoch); !errors.Is(err, unavailable) || !updated.Load() || checks != 1 {
+		t.Fatalf("record updated %v, sink checks %d, outcome %v", updated.Load(), checks, err)
+	}
+	for _, name := range []string{partialName, finalName} {
+		if got, err := os.ReadFile(filepath.Join(root, name)); err != nil || string(got) != name {
+			t.Fatalf("retained file changed: %q, %v", got, err)
+		}
+	}
 }
 
 func TestManagedDownloadChecksRemainingBytesBeforeWriting(t *testing.T) {

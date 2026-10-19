@@ -64,6 +64,14 @@ inline const std::vector<std::string> kNetworkCostGuarantees = {"abstraction.dow
 
 inline const std::vector<std::string> kWaitingExtensions = {"abstraction.download/waiting@1"};
 
+inline const std::vector<std::string> kScheduleExtensions = {"abstraction.download/schedule@1"};
+
+inline const std::vector<std::string> kScheduleClasses = {"interactive", "normal", "background"};
+
+inline const std::vector<std::string> kSubmitExtensions = {"abstraction.download/schedule@1"};
+
+inline const std::vector<std::string> kProvenanceExtensions = {"abstraction.download/provenance@1"};
+
 // When the executing service may move the bytes. network unmetered opens
 // sources only while the platform reports the path unmetered and requires
 // abstraction.download/network-cost@1; the attempt waits, holding no lease,

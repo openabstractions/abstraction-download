@@ -24,6 +24,9 @@ type switchApplier struct {
 	appliedScopes  []string
 	subjectChecked []string
 	subjectApplied []string
+	// quietChecked are the checks that ask nobody, which reuse makes
+	// [DL-R54].
+	quietChecked []string
 }
 
 func (a *switchApplier) set(check, apply string) {
@@ -70,6 +73,28 @@ func (a *switchApplier) ApplySubjectCredential(_ context.Context, subject accept
 		return nil, download.CredentialRefusal(name, a.apply)
 	}
 	return map[string]string{"Authorization": "Bearer subject-test-secret"}, nil
+}
+
+func (a *switchApplier) quiet(who, name string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.quietChecked = append(a.quietChecked, who)
+	if a.check != "applied" {
+		return download.CredentialRefusal(name, a.check)
+	}
+	return nil
+}
+
+func (a *switchApplier) CheckCredentialQuietly(_ context.Context, scope, name, host string) error {
+	return a.quiet(scope+"|"+name+"|"+host, name)
+}
+
+func (a *switchApplier) CheckSubjectCredentialQuietly(_ context.Context, subject acceptanceprovider.AuthenticatedSubject, name, host string) error {
+	return a.quiet(subject.Account+"|"+subject.Program+"|"+name+"|"+host, name)
+}
+
+func (a *switchApplier) CheckScopedSubjectCredentialQuietly(_ context.Context, subject acceptanceprovider.AuthenticatedSubject, name, host string) error {
+	return a.quiet(subject.Account+"|"+subject.Program+"|"+name+"|"+host, name)
 }
 
 func credentialSubmission(window api.HistoryWindow, key, locator string) api.Submission {

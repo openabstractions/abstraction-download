@@ -109,6 +109,14 @@ export const networkCostGuarantees = ["abstraction.download/network-cost@1"];
 
 export const waitingExtensions = ["abstraction.download/waiting@1"];
 
+export const scheduleExtensions = ["abstraction.download/schedule@1"];
+
+export const scheduleClasses = ["interactive", "normal", "background"];
+
+export const submitExtensions = ["abstraction.download/schedule@1"];
+
+export const provenanceExtensions = ["abstraction.download/provenance@1"];
+
 function writeConstraints(out, v, depth) {
     if (v.network !== "") {
     if (typeof v.network !== "string") throw new Refusal("wrong_type",0);

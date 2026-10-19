@@ -2,6 +2,7 @@ package serve
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -81,7 +82,7 @@ func TestHTTPPreparationNamesInputRefusalAndKeepsNamedCredentials(t *testing.T) 
 		e := HTTPExecution{Credentials: applier}
 		// The digest satisfies the egress scheme rule, leaving the credential's.
 		raw, _ := json.Marshal(map[string]any{"artifact": map[string]any{"digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000"}, "sources": []map[string]string{{"scheme": "http", "locator": "http://example.com/input", "credential": "fixture-name"}}})
-		outcome, reason := e.CheckAdmission("fixture-scope", download.Kind, raw, []string{CredentialGuarantee})
+		outcome, reason := e.CheckAdmission(context.Background(), "fixture-scope", download.Kind, raw, []string{CredentialGuarantee})
 		if outcome != api.AcceptanceOutcomeInvalid || reason != "credential:insecure_transport:fixture-name" {
 			t.Fatalf("http credential admitted: %v %q", outcome, reason)
 		}
@@ -105,14 +106,14 @@ func TestHTTPPreparationNamesInputRefusalAndKeepsNamedCredentials(t *testing.T) 
 			if spec.Sources[0].Attrs[download.CredentialAttr] != "fixture-name" || spec.Sources[0].Attrs[download.CredentialScopeAttr] != "fixture-scope" {
 				t.Fatal("named credential scope lost")
 			}
-			if outcome, reason := e.CheckAdmission("fixture-scope", download.Kind, raw, []string{CredentialGuarantee}); outcome != 0 || reason != "" {
+			if outcome, reason := e.CheckAdmission(context.Background(), "fixture-scope", download.Kind, raw, []string{CredentialGuarantee}); outcome != 0 || reason != "" {
 				t.Fatalf("named policy positive: %v %q", outcome, reason)
 			}
 			if len(applier.checked) != 1 || applier.checked[0] != "fixture-scope|fixture-name|example.com" || len(applier.appliedScopes) != 0 {
 				t.Fatal("admission skipped policy or applied a secret")
 			}
 			applier.set("not_permitted", "")
-			if outcome, _ := e.CheckAdmission("fixture-scope", download.Kind, raw, []string{CredentialGuarantee}); outcome == 0 {
+			if outcome, _ := e.CheckAdmission(context.Background(), "fixture-scope", download.Kind, raw, []string{CredentialGuarantee}); outcome == 0 {
 				t.Fatal("named credential policy refusal was lost")
 			}
 		})

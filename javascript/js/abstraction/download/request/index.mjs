@@ -22,7 +22,11 @@ export {
   newConstraints,
   newRequest,
   newSource,
+  provenanceExtensions,
+  scheduleClasses,
+  scheduleExtensions,
   scopedCredentialGuarantees,
+  submitExtensions,
   toJson,
   waitingExtensions,
 } from "./internal.mjs";

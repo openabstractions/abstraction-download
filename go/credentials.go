@@ -244,6 +244,9 @@ func credEnvName(name string) string {
 type hopCredential struct {
 	// name is the credential the source names, for a refusal's message.
 	name string
+	// identity is the account and that name: the key a host's 429 holds
+	// for the requests that carry this credential [DL-R53].
+	identity credentialIdentity
 	// applied names the headers the credential set on the first request.
 	applied []string
 	// apply returns the credential's headers for host, nil when the
@@ -259,6 +262,22 @@ type hopCredential struct {
 
 type hopCredentialKey struct{}
 
+type accountKey struct{}
+
+// withAccount returns ctx naming the account whose credentials a job's
+// requests carry. A host's 429 holds one credential of one account [DL-R53].
+func withAccount(ctx context.Context, account string) context.Context {
+	if account == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, accountKey{}, account)
+}
+
+func accountOf(ctx context.Context) string {
+	account, _ := ctx.Value(accountKey{}).(string)
+	return account
+}
+
 // withCredentialHops returns ctx carrying the per-redirect application of the
 // credential src names, given the headers headersFor resolved for its first
 // host. A source naming no credential returns ctx unchanged.
@@ -267,7 +286,7 @@ func withCredentialHops(ctx context.Context, src Source, creds Credentials, head
 	if name == "" || creds == nil {
 		return ctx
 	}
-	hop := &hopCredential{name: name}
+	hop := &hopCredential{name: name, identity: credentialIdentity{account: accountOf(ctx), name: name}}
 	if bound, ok := creds.(SourceCredentials); ok {
 		hop.refreshInitial = func(host string) (map[string]string, error) {
 			host, err := plainHost(host)

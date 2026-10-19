@@ -1,0 +1,111 @@
+name: publish a qualified Python protocol wheel
+run-name: "[oa-job:${{ inputs.publish_intent }}] publish ${{ inputs.version }} Python protocol wheel"
+
+# The split places this at .github/workflows/publish.yml. PyPI Trusted
+# Publishing uses that path's filename and the pypi deployment environment.
+# A release dispatch supplies the layer commit and the already qualified wheel
+# hash. Only the upload job can exchange an OIDC token.
+on:
+  workflow_dispatch:
+    inputs:
+      publish_intent:
+        description: Release operation identifier
+        required: true
+        type: string
+      version:
+        description: Qualified release version MAJOR.MINOR.PATCH
+        required: true
+        type: string
+      source:
+        description: Exact layer commit used to qualify the candidate wheel
+        required: true
+        type: string
+      wheel_sha256:
+        description: SHA-256 of the qualified candidate wheel
+        required: true
+        type: string
+      deadline:
+        description: Approved UTC boundary for starting the upload
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pypi-${{ inputs.version }}
+  cancel-in-progress: false
+
+env:
+  RELEASE_VERSION: ${{ inputs.version }}
+  LAYER_SOURCE: ${{ inputs.source }}
+  WHEEL_SHA256: ${{ inputs.wheel_sha256 }}
+  PUBLISH_INTENT: ${{ inputs.publish_intent }}
+  PUBLISH_DEADLINE: ${{ inputs.deadline }}
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    outputs:
+      package: ${{ steps.wheel.outputs.package }}
+      artifact_id: ${{ steps.artifact.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          ref: ${{ inputs.source }}
+          path: layer-source
+          persist-credentials: false
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: '3.12'
+      - name: reproduce the qualified wheel
+        id: wheel
+        run: |
+          python3 -B scripts/publish_protocol_wheel.py --source-root layer-source --source "$LAYER_SOURCE" \
+            --version "$RELEASE_VERSION" --wheel-sha256 "$WHEEL_SHA256" --output dist
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        id: artifact
+        with:
+          name: qualified-protocol-wheel-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist/*.whl
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/${{ needs.verify.outputs.package }}/
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: '3.12'
+      - name: require the verified artifact ID
+        env:
+          ARTIFACT_ID: ${{ needs.verify.outputs.artifact_id }}
+        run: '[[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]'
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          artifact-ids: ${{ needs.verify.outputs.artifact_id }}
+          path: dist
+      - name: recheck the exact upload bytes
+        run: |
+          python3 -B scripts/publish_protocol_wheel.py --source "$LAYER_SOURCE" \
+            --version "$RELEASE_VERSION" --wheel-sha256 "$WHEEL_SHA256" --output dist
+      - uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # v1.14.2
+        with:
+          packages-dir: dist/
+          print-hash: true

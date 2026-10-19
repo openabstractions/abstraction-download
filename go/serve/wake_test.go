@@ -20,7 +20,6 @@ import (
 	"github.com/openabstractions/abstraction-identity/listen"
 	api "github.com/openabstractions/abstraction-job/go/abstraction/job/acceptance"
 	"github.com/openabstractions/abstraction-job/go/acceptanceprovider"
-	resourceclient "github.com/openabstractions/abstraction-resource/go/client"
 	resourceservice "github.com/openabstractions/abstraction-resource/go/service"
 )
 
@@ -86,7 +85,7 @@ func TestDownloadsKeepOnlyTheirAuthenticatedOwnersAwake(t *testing.T) {
 	resourceDone := make(chan error, 1)
 	go func() { resourceDone <- host.Serve(resourceCtx) }()
 	defer func() { stopResource(); host.Close(); <-resourceDone }()
-	t.Setenv(resourceclient.EnvEndpoint, endpoint)
+	t.Setenv("ABSTRACTION_RESOURCE_ENDPOINT", endpoint)
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { <-r.Context().Done() }))
 	defer origin.Close()
 	fastService(t)
@@ -134,7 +133,7 @@ func TestDownloadsKeepOnlyTheirAuthenticatedOwnersAwake(t *testing.T) {
 	}
 	submit(a, "download-a")
 	idB := submit(b, "download-b")
-	waitFor(t, "two original-owner wake leases", 5*time.Second, func() bool { return len(book.AwakeHolds()) == 2 })
+	waitFor(t, "two original-owner wake leases", testWait(t), func() bool { return len(book.AwakeHolds()) == 2 })
 	for _, row := range book.AwakeHolds() {
 		if row.Account != account || row.Program != a.Subject.Program && row.Program != b.Subject.Program {
 			t.Fatal("daemon principal substituted", row)
@@ -151,7 +150,7 @@ func TestDownloadsKeepOnlyTheirAuthenticatedOwnersAwake(t *testing.T) {
 	if result, e := p.BindBinding(b).CancelWork(idB); e != nil || result.Outcome.String() != "requested" {
 		t.Fatal(result, e)
 	}
-	waitFor(t, "final B wake released", 5*time.Second, func() bool { return len(book.AwakeHolds()) == 0 && released.Load() == 1 })
+	waitFor(t, "final B wake released", testWait(t), func() bool { return len(book.AwakeHolds()) == 0 && released.Load() == 1 })
 	if taken.Load() != 1 {
 		t.Fatal("downloads took duplicate system requests", taken.Load())
 	}

@@ -12,8 +12,8 @@ import (
 // Two things happen here, and both used to be somebody else's problem:
 //
 //  1. Before fetching anything, ask whether these exact bytes are already on
-//     this machine. If they are, the transfer becomes a local copy — or, on one
-//     volume, a hardlink and no copy at all.
+//     this machine. If they are, the transfer becomes a local copy — or, on a
+//     volume that shares blocks, a reflink and no copy at all (place.go).
 //
 //  2. When a caller does not name a destination, let the store choose one.
 //     Sink{Partial, Final} used to be two strings every caller filled in by
@@ -40,16 +40,16 @@ func WithStorage(s storage.Store) Option {
 // The ordering is the whole feature: Runner tries sources by priority, so
 // cross-store dedup falls out of a design built for delegation, with no special
 // case anywhere. A model already pulled by Ollama is not downloaded again for
-// something else — it is copied, or hardlinked, and verified either way.
+// something else — it is copied, or reflinked, and verified either way.
 //
 // Verified, note. A hit is trusted only as far as the store's own naming
 // convention goes: Ollama's blobs hash to their own filenames, and Ollama does
 // not check them, so a corrupt blob there is a real possibility and this must
 // not be the last word on whether the bytes are right.
 //
-// The job store's own finished records come first. They are the one place a
-// digest was actually checked, and they were the copies nobody looked at when
-// 386 MB was fetched a third time on 2026-09-06.
+// The runner separately discovers the job store's finished records and
+// checks their provenance against the request. Their paths do not belong in
+// the request's serialized sources.
 func (s *client) alreadyHere(spec Spec) Spec {
 	if spec.Artifact.Digest == "" {
 		return spec
@@ -78,9 +78,6 @@ func (s *client) alreadyHere(spec Spec) Spec {
 		src.Priority = -100 + len(found) // ahead of anything a caller supplied
 		found = append(found, src)
 	}
-	for _, src := range proven(s.runner.Store, spec.Artifact.Digest, "") {
-		add(src)
-	}
 	// A store with no filesystem behind it cannot offer a file: source, and
 	// pretending otherwise would hand the runner a locator nothing can open.
 	if local, ok := s.opts.Storage.(storage.Local); ok {
@@ -105,6 +102,24 @@ func (s *client) alreadyHere(spec Spec) Spec {
 // record is the proof, so nothing is re-hashed to offer it. except is the job
 // asking, which must not be offered its own destination.
 func proven(store job.Store, digest, except string) []Source {
+	var out []Source
+	for _, c := range provenCopies(store, digest, except) {
+		out = append(out, c.src)
+	}
+	return out
+}
+
+// provenCopy is a proven file, the finished record that proved it and that
+// record's spec.
+type provenCopy struct {
+	src  Source
+	rec  *job.Record
+	spec Spec
+}
+
+// provenCopies is proven with each file's record, for the runner's reuse
+// check [DL-R54].
+func provenCopies(store job.Store, digest, except string) []provenCopy {
 	if digest == "" {
 		return nil
 	}
@@ -112,7 +127,7 @@ func proven(store job.Store, digest, except string) []Source {
 	if err != nil {
 		return nil
 	}
-	var out []Source
+	var out []provenCopy
 	var seen []os.FileInfo
 	for _, rec := range all {
 		if rec.ID == except || rec.Kind != Kind || (rec.State != job.StateTransferred && rec.State != job.StateComplete) {
@@ -135,13 +150,13 @@ func proven(store job.Store, digest, except string) []Source {
 			continue
 		}
 		seen = append(seen, st)
-		out = append(out, Source{
+		out = append(out, provenCopy{src: Source{
 			Scheme:   "file",
 			Locator:  final,
 			Priority: -200 + len(out),
 			Attrs:    map[string]string{"store": "job", "job": rec.ID},
 			proven:   true,
-		})
+		}, rec: rec, spec: spec})
 	}
 	return out
 }

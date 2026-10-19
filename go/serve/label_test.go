@@ -57,7 +57,7 @@ func TestDerivedDownloadLabel(t *testing.T) {
 		}
 	}
 	long := HTTPExecution{}.DeriveLabel("download", requestFor("https://host/"+strings.Repeat("é", 300)))
-	if normalized, err := api.NormalizeLabel(long); err != nil || normalized != long || !utf8.ValidString(long) || !strings.HasPrefix(long, "host · é") {
+	if normalized, err := acceptanceprovider.NormalizeLabel(long); err != nil || normalized != long || !utf8.ValidString(long) || !strings.HasPrefix(long, "host · é") {
 		t.Errorf("long label %q: %v", long, err)
 	}
 }

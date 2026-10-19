@@ -43,6 +43,23 @@ const list<string> network_cost_guarantees = ["abstraction.download/network-cost
 // The job record extension key a waiting attempt carries: a JSON string of
 // one word, <constraint>:<state>, such as network:metered. See DL-N5.
 const list<string> waiting_extensions = ["abstraction.download/waiting@1"]
+// The job record extension key that carries a download's scheduling hints: a
+// JSON object whose optional class is one of schedule_classes. An absent key,
+// an absent class and a class this list does not name all read as normal. The
+// request gains no member. See CONTRACT.md DL-R46.
+const list<string> schedule_extensions = ["abstraction.download/schedule@1"]
+// The schedule@1 classes, in the order the runner starts them: interactive
+// (a person or an app is waiting), normal (the default), background
+// (prefetch, predictive residency, updates). See CONTRACT.md DL-R46.
+const list<string> schedule_classes = ["interactive", "normal", "background"]
+// The record extensions an app may set when it submits a download, through
+// the job submission's extensions (abstraction-job JOB-A20). See CONTRACT.md
+// DL-R52.
+const list<string> submit_extensions = ["abstraction.download/schedule@1"]
+// The record extension key the runner writes when a download completes: the
+// sources that delivered its bytes, which decide who may reuse them. Only the
+// runner writes it. See CONTRACT.md DL-R54.
+const list<string> provenance_extensions = ["abstraction.download/provenance@1"]
 
 enum Network {
   1: any

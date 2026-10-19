@@ -16,8 +16,13 @@ import (
 
 // A small file submitted after a large one finishes while the large one is
 // still transferring: Adopt runs up to Workers jobs at once, each under its own
-// claim, and a job submitted during the sweep starts in a free slot.
+// claim, and a job submitted during the sweep starts in a free slot. The
+// store's change event starts it: the store announces its writes, and the
+// rescan cadence is longer than the test.
 func TestASmallJobFinishesWhileALargeOneRuns(t *testing.T) {
+	rescan := adoptRescan
+	adoptRescan = time.Hour
+	defer func() { adoptRescan = rescan }()
 	r, store, root := newRunner(t)
 	r.DeliverEach = true
 	large, largeDigest := payload(t, 1<<20)

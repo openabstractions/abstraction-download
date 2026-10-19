@@ -2,8 +2,7 @@
 
 *For operators.*
 
-For an operator hardening a machine against the hosts a download refusal
-already names. An application uses [the shared runtime](https://github.com/openabstractions/abstraction-download#through-the-shared-runtime)
+An application uses [the shared runtime](https://github.com/openabstractions/abstraction-download#through-the-shared-runtime)
 instead.
 
 Give one host-refusal list to the download provider and the operating system.
@@ -18,7 +17,9 @@ standard library.
 
 ## Run
 
-    go build -o bin/ ./download/reachwall
+From this folder:
+
+    go build -o bin/ .
     bin/reachwall                        # this platform's rules, printed
     bin/reachwall --os linux             # the other platform's, from anywhere
     bin/reachwall --program 'C:\Apps\x.exe'   # windows: one executable
@@ -36,9 +37,8 @@ With `{"127.0.0.1": "not this week, the disk is full"}` in the file, Linux gets
 
 and a program that connects anyway sees `EHOSTUNREACH`, while `journalctl -k`
 carries the line with the reason. `counter` says whether it ever fired.
-`ct state new` is the contract's moment, a connection opening; without it the
-rule also swallows the kernel's own *admin-prohibited* reply and the program
-retransmits for ever instead of being told.
+`ct state new` matches the contract's moment, a connection opening. It also
+lets the kernel's own *admin-prohibited* reply through to the program.
 
 ## What survives the translation
 
@@ -57,9 +57,8 @@ DNS answer frozen for ever, the same defect as a vendored CA bundle.
 
 - Windows resolves a name only from DNS answers it sees **after** the rule
   exists, only while Defender Network Protection is on, and not through DoH or
-  a proxy; a reboot forgets every address until the next query. The script
-  stops if Network Protection is off rather than install a rule that passes
-  everything. Measured 2026-09-06 on the owner's machine: off.
+  a proxy; a reboot forgets every address until the next query. The generated
+  script stops when Network Protection is off.
 - A name on Linux refuses nothing until something feeds its set. The tool says
   so on stderr every run.
 - A keyword for a host later allowed is left behind, inert, because a keyword

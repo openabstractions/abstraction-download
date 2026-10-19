@@ -111,14 +111,6 @@ func StopInventory() {
 	inv.mu.Unlock()
 }
 
-// inventoryOn is whether this process hashes listed files; stop closes when
-// it no longer does.
-func inventoryOn() (bool, <-chan struct{}) {
-	inv.mu.Lock()
-	defer inv.mu.Unlock()
-	return inv.enabled, inv.stop
-}
-
 // resumeInventory starts a pass when this process runs the inventory; a
 // pass already running runs once more.
 func resumeInventory() {

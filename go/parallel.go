@@ -341,6 +341,8 @@ func (r *Runner) parallel(ctx context.Context, rec *job.Record, epoch int64, par
 		file: f, size: p.size,
 		have:       append(job.Ranges(nil), have...),
 		landed:     map[int64]int64{},
+		total:      &r.moved,
+		meter:      r.meterOf(rec.ID),
 		validators: carried.Version(),
 		owner:      carried.Source,
 		onIntent:   func(want job.Want) { onIntent(want); stop() },
@@ -366,42 +368,81 @@ func (r *Runner) parallel(ctx context.Context, rec *job.Record, epoch int64, par
 		todo = append(todo, p.rangesOf(g)...)
 	}
 
-	work := make(chan job.Range)
-	fail := make(chan error, r.connections())
-	var wg sync.WaitGroup
-	for i := 0; i < r.connections(); i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for rng := range work {
-				err := r.fetchRange(ctx, rec.ID, serving, w, RangeRequest{
-					Range: rng, Out: f, Beat: keep.beat,
-					Landed: w.arrival(rng.Start),
-				})
-				if err == nil {
-					err = w.proved(rng)
-				}
-				if err != nil {
-					select {
-					case fail <- err:
-					default:
-					}
-					stop()
-					return
-				}
-			}
-		}()
-	}
-feed:
-	for _, rng := range todo {
-		select {
-		case work <- rng:
-		case <-ctx.Done():
-			break feed
+	// Below segmentFloor the runner's Connections fetch the plan's ranges in
+	// order. At and above it the count adapts and free connections split the
+	// widest range still arriving [DL-R55].
+	adaptive := p.size >= r.segmentFloor()
+	segs := &segmenter{todo: todo, split: adaptive && cuttable(serving)}
+	fail := make(chan error, segmentsMax+r.connections())
+	// live counts the connections running. When the last one ends, nothing
+	// is left to fetch or the context ended, and no connection starts after.
+	var (
+		spawnMu  sync.Mutex
+		live     int
+		finished bool
+		allEnded = make(chan struct{})
+	)
+	var worker func()
+	spawn := func(n int) {
+		spawnMu.Lock()
+		defer spawnMu.Unlock()
+		if finished {
+			return
+		}
+		live += n
+		for range n {
+			go worker()
 		}
 	}
-	close(work)
-	wg.Wait()
+	worker = func() {
+		defer func() {
+			spawnMu.Lock()
+			defer spawnMu.Unlock()
+			if live--; live == 0 {
+				finished = true
+				close(allEnded)
+			}
+		}()
+		for ctx.Err() == nil {
+			rng, cut, ok := segs.next()
+			if !ok {
+				return
+			}
+			err := r.fetchRange(ctx, rec.ID, serving, w, RangeRequest{
+				Range: rng, Out: f, Beat: keep.beat,
+				Landed: w.arrival(rng.Start), Cut: cut,
+			})
+			if err == nil {
+				err = w.proved(job.Range{Start: rng.Start, End: cut.End()})
+			}
+			segs.done(cut)
+			if err != nil {
+				select {
+				case fail <- err:
+				default:
+				}
+				stop()
+				return
+			}
+		}
+	}
+	controlled := make(chan struct{})
+	controlling := make(chan struct{})
+	if adaptive {
+		limit := segmentLimit(serving)
+		start := min(segmentsStart, limit)
+		spawn(segs.setTarget(start))
+		go func() {
+			defer close(controlling)
+			segmentControl(controlled, r.segmentWindow(), &w.moved, segs, start, limit, spawn)
+		}()
+	} else {
+		close(controlling)
+		spawn(segs.setTarget(r.connections()))
+	}
+	<-allEnded
+	close(controlled)
+	<-controlling
 	quiet()
 
 	// Read the context BEFORE stopping the keeper: stopping cancels the context
@@ -459,8 +500,15 @@ func (r *Runner) fetchRange(ctx context.Context, operationID string, serving []r
 		if err := networkAllows(ctx); err != nil {
 			return err
 		}
+		if req.Cut != nil {
+			// Another connection may have taken the rest of this range.
+			req.Range.End = req.Cut.End()
+		}
 		if at := reached.Load(); at > req.Range.Start && at < req.Range.End {
 			req.Range.Start = at
+		}
+		if req.Range.Start >= req.Range.End {
+			return nil
 		}
 		req.Source = s.src
 		if w != nil {
@@ -476,6 +524,11 @@ func (r *Runner) fetchRange(ctx context.Context, operationID string, serving []r
 		// returning 401 two thirds of the way through, at the point where the
 		// cost of being wrong is highest.
 		headers, err := headersFor(s.src, credentials)
+		if err == nil {
+			// Recorded as a source that may deliver bytes before it is
+			// opened [DL-R54].
+			err = r.marksFor(operationID).mark(s.src)
+		}
 		if err == nil {
 			req.Headers = headers
 			req.Reach = r.Reach
@@ -537,6 +590,13 @@ type progress struct {
 	// path, and mu is held across a record write.
 	lmu    sync.Mutex
 	landed map[int64]int64
+	// moved counts the bytes landed in this run, for the segment count's
+	// throughput windows [DL-R55].
+	moved atomic.Int64
+	// total is the runner's count of bytes written, for its pool [DL-R58].
+	total *atomic.Int64
+	// meter is the job's live rate [DL-R59].
+	meter *rateMeter
 }
 
 // version is the validators the checkpoint records: the version and the
@@ -620,7 +680,12 @@ func (p *progress) served(key string, v Validators) error {
 func (p *progress) arrival(start int64) func(int64) {
 	return func(at int64) {
 		p.lmu.Lock()
-		if at > p.landed[start] {
+		if prev := max(p.landed[start], start); at > prev {
+			p.moved.Add(at - prev)
+			if p.total != nil {
+				p.total.Add(at - prev)
+			}
+			p.meter.add(at - prev)
 			p.landed[start] = at
 		}
 		p.lmu.Unlock()

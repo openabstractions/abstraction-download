@@ -6,7 +6,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"net/http/httptest"
@@ -88,6 +90,60 @@ func TestHTTPExecutionServesAnArchivedFileWithoutTheNetwork(t *testing.T) {
 	}
 	if n := hits.Load(); n != 0 {
 		t.Fatalf("an archived download reached its source %d times", n)
+	}
+}
+
+func TestHTTPExecutionKeepsVerifiedDownloadInAnEmptyArchive(t *testing.T) {
+	// Use the archive's normal minimum for write-back.
+	body := testBody(50 << 20)
+	sha := fmt.Sprintf("%x", sha256.Sum256(body))
+	state, folder := t.TempDir(), t.TempDir()
+	archive.UseState(state)
+	t.Cleanup(func() { archive.UseState("") })
+	// A test-sized volume with room for the copy, whatever the host has free.
+	t.Cleanup(archive.UseVolumeSpace(func(string) (int64, int64, error) { return 1 << 30, 2 << 30, nil }))
+	if err := archive.SetFolder(t.Context(), folder); err != nil {
+		t.Fatal(err)
+	}
+	if err := archive.SetKeep(t.Context(), true); err != nil {
+		t.Fatal(err)
+	}
+	if entries, err := os.ReadDir(folder); err != nil || len(entries) != 0 {
+		t.Fatalf("the archive must start empty: %v, %v", entries, err)
+	}
+
+	server, hits := countingServer(t, body)
+	p, err := acceptanceprovider.OpenWithExecutor(t.TempDir(), "owner", HTTPExecution{Archive: archive.Service{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	execute(t, p)
+	id, _ := submitDownload(t, p, "archive-write-back", 0, body, true, server.URL+"/fixture.bin")
+	waitFor(t, "the source download to complete", 20*time.Second, func() bool {
+		return observe(t, p, id).State.String() == "complete"
+	})
+	if hits.Load() == 0 {
+		t.Fatal("the empty archive did not lead to a source request")
+	}
+
+	path := filepath.Join(folder, "sha256", sha)
+	queue := filepath.Join(state, "downloads", "archive-out")
+	waitFor(t, "the verified copy to reach the archive and leave the queue", 20*time.Second, func() bool {
+		_, entryErr := os.Stat(path)
+		pending, queueErr := os.ReadDir(queue)
+		return entryErr == nil && queueErr == nil && len(pending) == 0
+	})
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := sha256.New()
+	n, err := io.Copy(digest, file)
+	if err := errors.Join(err, file.Close()); err != nil {
+		t.Fatal(err)
+	}
+	if got := hex.EncodeToString(digest.Sum(nil)); n != int64(len(body)) || got != sha {
+		t.Fatalf("archive wrote %d bytes with SHA-256 %s, want %d bytes with SHA-256 %s", n, got, len(body), sha)
 	}
 }
 

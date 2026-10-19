@@ -72,6 +72,12 @@ refusal {
 // never carries `cause`. A reader that knows only failure@1 keeps the class.
 const list<string> failure_names = ["abstraction.download/failure@1", "abstraction.download/failure@2"]
 
+// The download archive's folder is one setting, this config@2 key (architect
+// ruling 2026-11-23, B3). Its descriptor lives in the config catalogue,
+// abstraction-config/keys.json; the runtime and the Panel read it through
+// the config service. The archive is the one NAS path downloads have.
+const string archive_folder_setting = "download.archive_folder"
+
 // Why the last attempt ended, and whether trying again could ever help.
 //
 // Both, together, because a caller reads them back as one thing. `error` is

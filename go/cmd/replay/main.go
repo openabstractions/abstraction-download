@@ -29,6 +29,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -98,26 +99,36 @@ func capabilitiesWith(fixture string, fetchers *dl.Fetchers) string {
 	return "store transfer wire wanted"
 }
 
+// downloadExtensions are the record extensions this layer reads, each never
+// critical by its own rule. An unreadable failure class and an absent one are
+// one answer [DL-E16], and the typed cause beside it never decides the class.
+// A waiting attempt records no failure [DL-N5], and the word clears the moment
+// the transfer moves again. An unknown or unreadable class reads as normal
+// [DL-R46], and Raised reads an unreadable raise as none. An unreadable
+// provenance@1 is reused by its owner alone [DL-R54]. Each payload carries its
+// own fallback, and a reader that refused the record over one would contradict
+// it.
+var downloadExtensions = []string{
+	dl.FailureExtension,
+	dl.FailureCauseExtension,
+	dl.WaitingExtension,
+	dl.ScheduleExtension,
+	dl.RaiseExtension,
+	dl.ProvenanceExtension,
+}
+
 // models is the content-set roster: every name this implementation can read,
 // and whether it may be marked critical. A record naming anything absent here
 // in `critical` is refused, so the roster is the whole of what this reader
 // negotiates over and it belongs where a harness can diff it against the other
 // two.
 func models() string {
-	names := append(job.KnownFeatures(), dl.FailureExtension, dl.FailureCauseExtension, dl.WaitingExtension)
+	names := append(job.KnownFeatures(), downloadExtensions...)
 	sort.Strings(names)
 	var lines []string
 	for _, name := range names {
-		// The failure class is never critical by its own rule: an unreadable
-		// class and an absent class are one answer [DL-E16], so refusing the
-		// record over it would contradict the payload's own fallback. The typed
-		// cause rides beside it and never decides the class, so it is not either.
-		// The waiting word is the same shape of fact: advisory, cleared the
-		// moment the transfer moves again, and "a waiting attempt records no
-		// failure" [DL-N5] — a reader that does not know it sees the state and
-		// checkpoint underneath unchanged.
 		mark := "critical-ok"
-		if job.NeverCritical(name) || name == dl.FailureExtension || name == dl.FailureCauseExtension || name == dl.WaitingExtension {
+		if job.NeverCritical(name) || slices.Contains(downloadExtensions, name) {
 			mark = "never-critical"
 		}
 		lines = append(lines, name+" "+mark)

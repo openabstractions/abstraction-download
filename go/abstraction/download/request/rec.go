@@ -270,6 +270,14 @@ var NetworkCostGuarantees = []string{"abstraction.download/network-cost@1"}
 
 var WaitingExtensions = []string{"abstraction.download/waiting@1"}
 
+var ScheduleExtensions = []string{"abstraction.download/schedule@1"}
+
+var ScheduleClasses = []string{"interactive", "normal", "background"}
+
+var SubmitExtensions = []string{"abstraction.download/schedule@1"}
+
+var ProvenanceExtensions = []string{"abstraction.download/provenance@1"}
+
 // When the executing service may move the bytes. network unmetered opens
 // sources only while the platform reports the path unmetered and requires
 // abstraction.download/network-cost@1; the attempt waits, holding no lease,
