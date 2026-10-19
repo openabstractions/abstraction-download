@@ -54,6 +54,11 @@ func (r *Runner) Adopt(ctx context.Context) (int, error) {
 		turns  = map[string]int{}
 		turn   int
 		tried  = map[string]bool{}
+		// left holds the jobs that ended since the last orphan read began,
+		// true for one paused for interactive work. That read may have met
+		// their leases still held, so a look counts them as unfinished until
+		// the next read [DL-R59].
+		left = map[string]bool{}
 	)
 	ended := make(chan struct{}, 1)
 	changes := job.WatchChanges(r.Store)
@@ -85,7 +90,9 @@ func (r *Runner) Adopt(ctx context.Context) (int, error) {
 			defer cancel()
 			adopted, err := r.adoptOne(jctx, c.id)
 			mu.Lock()
-			if a := active[c.id]; a != nil && a.paused {
+			a := active[c.id]
+			left[c.id] = a != nil && a.paused
+			if a != nil && a.paused {
 				// Paused for interactive work: the checkpoint is kept and
 				// the lease let go, and the job may start again in this
 				// call once nothing interactive runs or waits.
@@ -165,7 +172,7 @@ func (r *Runner) Adopt(ctx context.Context) (int, error) {
 			start(c)
 		}
 		// Every job left waiting names what holds it [DL-R60].
-		r.noteWaits(orphans, active, held, r.Workers == 0 && workers <= PoolMin && r.nearFloor())
+		r.noteWaits(orphans, active, left, held, r.Workers == 0 && workers <= PoolMin && r.nearFloor())
 		idle := len(active) == 0
 		skipped := maps.Clone(tried)
 		for id := range active {
@@ -208,6 +215,11 @@ func (r *Runner) Adopt(ctx context.Context) (int, error) {
 				timer.Stop()
 			}
 		}
+		// A job that ended before this read began shows in it as the store
+		// holds it now.
+		mu.Lock()
+		clear(left)
+		mu.Unlock()
 		next, _, err := readable(r.Store.Orphans())
 		if err != nil {
 			mu.Lock()
@@ -513,8 +525,10 @@ func schedule(cands []candidate, active []activeJob, workers int, turns map[stri
 // of this kind that is not moving: a host's hold or a retry's backoff for one
 // the scheduler may not start yet, the scheduler's reason for one it did not
 // start, and interactive work for one it paused. A slot held back for the
-// disk's floor names the disk [DL-R60].
-func (r *Runner) noteWaits(orphans []*job.Record, active map[string]*activeJob, scheduled map[string]string, nearFloor bool) {
+// disk's floor names the disk [DL-R60]. A job in left ended after the orphan
+// read began: it keeps its meter, and its pause word while it was paused, so a
+// resumed transfer carries its rate on [DL-R59].
+func (r *Runner) noteWaits(orphans []*job.Record, active map[string]*activeJob, left map[string]bool, scheduled map[string]string, nearFloor bool) {
 	words := map[string]string{}
 	live := map[string]bool{}
 	for _, o := range orphans {
@@ -524,6 +538,12 @@ func (r *Runner) noteWaits(orphans []*job.Record, active map[string]*activeJob, 
 		live[o.ID] = true
 		if word := r.heldWord(o); word != "" {
 			words[o.ID] = word
+		}
+	}
+	for id, paused := range left {
+		live[id] = true
+		if paused && words[id] == "" {
+			words[id] = WaitInteractive
 		}
 	}
 	for id, word := range scheduled {

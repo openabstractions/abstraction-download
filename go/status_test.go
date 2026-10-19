@@ -74,3 +74,31 @@ func TestLiveHostWaitShowsOnlyWhileNothingMoves(t *testing.T) {
 		t.Fatalf("the scheduler's word reads %q", got)
 	}
 }
+
+// A look's orphan read can meet a paused job's lease still held, and the job
+// can leave the running set before the look uses that read. The look keeps
+// the job's meter and its pause word, so the resumed transfer shows its ETA
+// at once [DL-R59, DL-R60]. A later look that neither lists nor runs the job
+// forgets it.
+func TestALookKeepsTheMeterOfAJobThatLeftAfterTheOrphanRead(t *testing.T) {
+	now := time.Unix(1_000_000, 0)
+	live := &LiveDownloads{now: func() time.Time { return now }}
+	r := &Runner{Live: live}
+	m := live.begin("bg", 0, 100<<20)
+	for range 40 {
+		now = now.Add(100 * time.Millisecond)
+		m.add(1 << 20 / 10)
+	}
+	m.stop(now)
+	r.noteWaits(nil, nil, map[string]bool{"bg": true}, nil, false)
+	if p, ok := live.Progress("bg"); !ok || p.ETA == 0 {
+		t.Fatalf("the paused job's progress after the look: %+v, %v", p, ok)
+	}
+	if got := live.Waiting("bg"); got != WaitInteractive {
+		t.Fatalf("the paused job reads waiting %q", got)
+	}
+	r.noteWaits(nil, nil, nil, nil, false)
+	if _, ok := live.Progress("bg"); ok {
+		t.Fatal("a job no look lists or runs keeps its meter")
+	}
+}
