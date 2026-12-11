@@ -64,6 +64,40 @@ func stageProven(t *testing.T, store job.Store, id string, verified int64) {
 	}
 }
 
+type restartOnlyDelegate struct{ *fakeDelegate }
+
+func (d restartOnlyDelegate) Capabilities() []Capability {
+	return []Capability{CapSurvivesProcessExit, CapDelegates}
+}
+
+func TestADurableCheckpointIsNotHandedToARestartOnlyDelegate(t *testing.T) {
+	runner, store, _ := newRunner(t)
+	delegate := newFakeDelegate(nil)
+	runner.Delegators = NewDelegators(restartOnlyDelegate{delegate})
+	id, err := Submit(store, Spec{
+		Artifact: Artifact{Size: 1 << 20},
+		Sources:  []Source{{Scheme: "https", Locator: "https://example.invalid/artifact"}},
+		Sink:     Sink{Final: "out/artifact"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const verified = 256 << 10
+	stageProven(t, store, id, verified)
+	if err := runner.Delegate(t.Context(), id); !errors.Is(err, ErrNoDelegator) {
+		t.Fatalf("restart-only delegate was eligible: %v", err)
+	}
+	record, err := store.Load(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkpoint, err := CheckpointOf(record)
+	if err != nil || checkpoint.VerifiedPrefix != verified || !store.Claimable(record) || delegate.next != 0 {
+		t.Fatalf("handover lost the checkpoint or lease: prefix %d, lease %+v, delegate starts %d, error %v",
+			checkpoint.VerifiedPrefix, record.Lease, delegate.next, err)
+	}
+}
+
 // The kill condition. A plugin that claims resumption and starts from zero is
 // caught, named, and not believed again — and the bytes it was about to waste
 // stay where they were proven.

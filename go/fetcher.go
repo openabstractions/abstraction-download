@@ -483,6 +483,11 @@ type RangeRequest struct {
 	// checkpointed byte. A fetcher that never calls it keeps whole-range
 	// granularity.
 	Landed func(at int64)
+	// Cut, when set, is the range's current end. The owner may move it
+	// earlier while the range arrives and fetch the rest on another
+	// connection; a fetcher writing through copyRange stops there and
+	// reports the range whole [DL-R55].
+	Cut *RangeCut
 }
 
 // RangeFetcher is a Fetcher whose sources can serve a bounded range, which is

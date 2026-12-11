@@ -22,11 +22,13 @@ func TestEveryLinkedTierSaysWhatItIsAProviderOver(t *testing.T) {
 	}
 }
 
-// And the two that ship say different things, which is the distinction the
-// adoption levels turn on: BITS is Windows' own transfer service, a NAS is us
-// at the far end of a share.
+// And the tier that ships says which kind it is, which is the distinction the
+// adoption levels turn on: BITS is Windows' own transfer service. The job-folder
+// NAS tier, a provider over ours, left with ruling B2 of
+// decisions/RULINGS-2026-11-23-lend-nas-logging.md. The download archive, the
+// one NAS path, lives inside the download service.
 func TestTheShippedTiersSayWhichKindTheyAre(t *testing.T) {
-	want := map[string]download.Over{"bits": download.OverPlatform, "nas": download.OverOurs}
+	want := map[string]download.Over{"bits": download.OverPlatform}
 	for _, o := range download.Offers(config.Config{}) {
 		if w, ok := want[o.System]; ok {
 			if o.Over != w {

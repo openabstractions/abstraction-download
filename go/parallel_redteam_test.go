@@ -270,13 +270,18 @@ func (s *fencingStore) Renew(id string, epoch int64, ttl time.Duration) (*job.Re
 // recorded after it. The file may still grow by the chunk each stream had
 // already read — that is the bound, and it is checked.
 func TestARefusedRenewalStopsEveryRange(t *testing.T) {
+	// The first renewal must land before the lease lapses, so the TTL leaves
+	// room for a loaded machine to delay it by a second. The source drips
+	// slowly enough that each range is still arriving at the second renewal,
+	// the one the store refuses.
+	const ttl = 2 * time.Second
 	body, digest := payload(t, minParallel+7)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Range") == "bytes=0-0" {
 			http.ServeContent(w, r, "blob.bin", time.Unix(0, 0), bytes.NewReader(body))
 			return
 		}
-		http.ServeContent(w, r, "blob.bin", time.Unix(0, 0), &drip{r: bytes.NewReader(body), every: 5 * time.Millisecond})
+		http.ServeContent(w, r, "blob.bin", time.Unix(0, 0), &drip{r: bytes.NewReader(body), every: ttl / 50})
 	}))
 	t.Cleanup(srv.Close)
 
@@ -288,7 +293,7 @@ func TestARefusedRenewalStopsEveryRange(t *testing.T) {
 	store := &fencingStore{FileStore: fs}
 	r := NewRunner(store, "test-runner")
 	r.Connections = 2
-	r.LeaseTTL = 300 * time.Millisecond
+	r.LeaseTTL = ttl
 	id, err := Submit(store, Spec{
 		Artifact: Artifact{Digest: digest, Size: int64(len(body))},
 		Sources:  []Source{{Scheme: "https", Locator: srv.URL + "/blob.bin"}},

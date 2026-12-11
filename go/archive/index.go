@@ -21,7 +21,7 @@ import (
 )
 
 // The download archive's listing (ruling of 2026-11-09 in
-// backlog/network-storage-tier-nas-for-models-and-files.md). A NAS keeps
+// done/network-storage-tier-nas-for-models-and-files.md). A NAS keeps
 // models under human names and in provider-specific cache layouts. The
 // walk lists the folder's names, sizes and modification times, opening no
 // file, and saves them in download-archive-index.json beside the setting.
@@ -75,6 +75,9 @@ type File struct {
 	Size     int64  `json:"size"`
 	Modified int64  `json:"modified"`
 	SHA256   string `json:"sha256,omitempty"`
+	// Stated marks a SHA256 the folder's SHA256SUMS states and OA has not
+	// hashed; a copy that hashes the file records its own.
+	Stated bool `json:"stated,omitempty"`
 }
 
 func indexPath() (string, error) {
@@ -276,6 +279,14 @@ func listedFor(folder string, index Listing, w Want, recorded bool) []File {
 		if _, spent := rejected.Load(filepath.Join(folder, filepath.FromSlash(file.Path))); spent {
 			continue
 		}
+		// OA's own folder holds content-name entries, their provenance and
+		// copies still being written. Only the content name is a candidate,
+		// with its provenance; a partial copy, a sidecar or the folder spelled
+		// in another case, which a case-insensitive share lists, is none
+		// (DL-R54).
+		if ownFolder(file.Path) && file.Path != content {
+			continue
+		}
 		switch {
 		case file.SHA256 != "" && file.SHA256 != sha:
 			if recorded && w.Bytes > 0 {
@@ -303,6 +314,13 @@ type candidate struct {
 // openArchiveMember bounds the metadata and native relative open together.
 // Read calls retain the exact file and ancestor handles for the caller.
 func openArchiveMember(ctx context.Context, folder, relative string, read bool, timeout time.Duration) (*restoreFile, os.FileInfo, string, error) {
+	return openArchiveMemberOwned(ctx, folder, relative, read, timeout, nil)
+}
+
+// archiveMemberOpen lets a fixture hold the native member open itself.
+var archiveMemberOpen = openDownloadMember
+
+func openArchiveMemberOwned(ctx context.Context, folder, relative string, read bool, timeout time.Duration, work *archiveProofWork) (*restoreFile, os.FileInfo, string, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	type result struct {
@@ -312,9 +330,15 @@ func openArchiveMember(ctx context.Context, folder, relative string, read bool, 
 		err  error
 	}
 	done := make(chan result)
+	if work != nil {
+		work.pending.Add(1)
+	}
 	go func() {
+		if work != nil {
+			defer work.pending.Done()
+		}
 		var got result
-		got.file, got.err = openDownloadMember(ctx, folder, relative, read)
+		got.file, got.err = archiveMemberOpen(ctx, folder, relative, read)
 		if got.err == nil {
 			got.info, got.err = got.file.Stat()
 		}
@@ -378,7 +402,13 @@ func scanSources(ctx context.Context, folder string, w Want, limit int, skipMana
 		return nil, false
 	}
 	var found []candidate
+	var copyCandidates int
 	managedRejected := false
+	// contentKey identifies the content-name entry's file. A listed file
+	// that is that file under another name, such as a hard link, is no
+	// candidate of its own: it would be taken without the entry's
+	// provenance (DL-R54).
+	contentKey := ""
 	look := func(relative string, listed *File) bool {
 		file := filepath.Join(folder, filepath.FromSlash(relative))
 		if _, spent := rejected.Load(file); spent {
@@ -401,13 +431,7 @@ func scanSources(ctx context.Context, folder string, w Want, limit int, skipMana
 			}
 			return true
 		}
-		if !info.Mode().IsRegular() || !w.sizeFits(info.Size()) {
-			if listed == nil && info.Mode().IsRegular() {
-				// OA's own content-name entry of the wrong size moves aside.
-				quarantine(ctx, folder, sha, key, errSizeDiffers)
-				managedRejected = true
-				return true
-			}
+		if !info.Mode().IsRegular() || (listed != nil && !w.sizeFits(info.Size())) {
 			logf("skipped %s: its size differs from the download", file)
 			return true
 		}
@@ -417,11 +441,25 @@ func scanSources(ctx context.Context, folder string, w Want, limit int, skipMana
 		} else if listed != nil && listed.SHA256 != "" && listed.SHA256 != sha {
 			return true
 		}
+		if listed == nil {
+			contentKey = occurrenceFile(key)
+		} else if contentKey != "" && occurrenceFile(key) == contentKey {
+			return true
+		}
 		found = append(found, candidate{file, relative, key, info})
-		return len(found) < limit
+		// A wrong-size managed entry may be checked for damage, but it
+		// cannot use one of this download's actual copy candidates.
+		if w.sizeFits(info.Size()) {
+			copyCandidates++
+		}
+		return copyCandidates < limit
 	}
 	content := "sha256/" + sha
-	if !skipManaged && !look(content, nil) {
+	if skipManaged {
+		if _, _, key, err := openArchiveMember(ctx, folder, content, false, probeTimeout); err == nil {
+			contentKey = occurrenceFile(key)
+		}
+	} else if !look(content, nil) {
 		return found, managedRejected
 	}
 	index, _ := readIndex(folder)
@@ -434,6 +472,24 @@ func scanSources(ctx context.Context, folder string, w Want, limit int, skipMana
 		}
 	}
 	return found, managedRejected
+}
+
+// occurrenceFile is the file's own identity within an archiveOccurrence key,
+// whatever folder holds it: two names of one file, as a hard link gives,
+// read the same.
+func occurrenceFile(occurrence string) string {
+	parts := strings.Split(occurrence, "\x00")
+	if len(parts) < 3 {
+		return ""
+	}
+	return parts[len(parts)-3]
+}
+
+// ownFolder reports whether a listed path lies in OA's own sha256 folder,
+// in any case: a case-insensitive share lists it as the person spelled it.
+func ownFolder(path string) bool {
+	const own = "sha256/"
+	return len(path) >= len(own) && strings.EqualFold(path[:len(own)], own)
 }
 
 // copies counts this process's candidate copies per download; gaveUp holds
@@ -573,7 +629,7 @@ func walk(folder string) walkOutcome {
 	}
 	slices.SortFunc(out.files, func(a, b File) int { return strings.Compare(a.Path, b.Path) })
 	for i, file := range out.files {
-		out.files[i].SHA256 = out.sums[file.Path]
+		out.files[i].SHA256, out.files[i].Stated = out.sums[file.Path], out.sums[file.Path] != ""
 	}
 	return out
 }
@@ -785,7 +841,7 @@ func runWalk(folder string) bool {
 			// A hash recorded for the unchanged file stands; a stated one
 			// from SHA256SUMS seeds a file that has none.
 			if old, held := recorded[file.Path]; held && old.Size == file.Size && old.Modified == file.Modified && old.SHA256 != "" {
-				out.files[i].SHA256 = old.SHA256
+				out.files[i].SHA256, out.files[i].Stated = old.SHA256, old.Stated
 			}
 		}
 		return Listing{Folder: folder, WalkedAt: time.Now().UTC(), Incomplete: out.incomplete, Limit: out.limit, Files: out.files}, nil

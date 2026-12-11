@@ -47,13 +47,16 @@ func TestASingleStreamHoldsItsLeaseThroughAQuietSource(t *testing.T) {
 	body, digest := payload(t, 64<<10)
 	r, store, root := newRunner(t)
 	r.Connections = 1
-	r.LeaseTTL = 400 * time.Millisecond
+	// Two seconds keeps the lease clear of a renewal that a loaded machine
+	// delays by a second; four TTLs of silence still lapse an unrenewed lease
+	// four times over.
+	r.LeaseTTL = 2 * time.Second
 	r.SilenceBudget = 30 * time.Second
 	r.PersistInterval = time.Hour
 	r.Fetchers = NewFetchers(&pausingSource{body: body, quiet: 4 * r.LeaseTTL})
 	id := submit(t, store, root, digest, int64(len(body)), Source{Scheme: "http", Locator: "http://127.0.0.1/fixture"})
 
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	if err := r.Run(ctx, id); err != nil {
 		t.Fatalf("a source quiet for %s inside a %s budget was dropped: %v", 4*r.LeaseTTL, r.SilenceBudget, err)

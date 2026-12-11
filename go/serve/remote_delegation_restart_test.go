@@ -27,6 +27,11 @@ func (r *admissionRefusingRemote) Submit(api.Submission) (api.AcceptanceResult, 
 	r.submits++
 	return api.AcceptanceResult{Outcome: r.outcome, Reason: r.reason}, nil
 }
+
+func (r *admissionRefusingRemote) SubmitWithExtensions(api.SubmissionWithExtensions) (api.AcceptanceResult, error) {
+	r.submits++
+	return api.AcceptanceResult{Outcome: r.outcome, Reason: r.reason}, nil
+}
 func (*admissionRefusingRemote) Reconcile(api.RequestIdentity) (api.AcceptanceResult, error) {
 	return api.AcceptanceResult{Outcome: api.AcceptanceOutcomeDefinitelyNotAccepted}, nil
 }

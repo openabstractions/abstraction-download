@@ -4,27 +4,22 @@
 [For provider implementers](#for-provider-implementers-and-the-deprecated-in-process-client).*
 
 A download here is a job: the application submits it to OA's shared runtime and
-reads the result later. The example is in
-[Through the shared runtime](#through-the-shared-runtime).
+reads the result later. The request says where the bytes may come from, how to
+verify them and where the finished content belongs. The download outlives the
+application that asked and survives the service restarting. The runtime
+verifies the bytes against a digest when one is given, and copies a finished
+record with that digest instead of fetching it again. It delegates the
+transfer to an allowed downloader, keeps progress in one job table and reports
+a recoverable result.
 
-**What's new here:** A download outlives the application that asked: the
-runtime runs it as a job, it survives the service restarting, the bytes are
-verified against a digest when one is given, and a digest already fetched is
-copied instead of fetched again.
-
-Give an application a download that can keep running after the application
-closes. The request says where the bytes may come from, how to verify them and
-where the finished content belongs. A digest identifies the bytes once: a
-finished record with that digest is copied rather than fetched again, whoever
-requested it first. The runtime delegates the transfer to an allowed
-downloader, keeps progress in one job table and reports a recoverable result.
-
-A finished download is not readable through
+A finished download is readable by digest through
 [`abstraction-storage`](https://github.com/openabstractions/abstraction-storage)'s
-`content-reader@1` by its digest: the runtime never copies a download's bytes
-into the content root on completion. [The worked bridge](#into-the-content-store)
-below reads a finished download's bytes and writes them through
-`content-writer@1`, the step that makes them readable by digest.
+`content-reader@1` only after the application writes it there.
+[Into the content store](#into-the-content-store) shows that step.
+
+One module of [Open Abstractions](https://github.com/openabstractions/abstractions),
+the parent project, which holds the scope rules and the conformance suite that
+judges implementations of this contract.
 
 ## Through the shared runtime
 
@@ -56,7 +51,7 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
 	defer cancel()
 
-	jobs, err := facade.Discover().ResolveJobs(ctx, facade.Requirements{})
+	jobs, err := facade.Discover().ResolveJobAcceptance(ctx, facade.Requirements{})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -153,9 +148,8 @@ bytes instead. A file already at the path stops the link with `exists`, so
 remove the old file before a second run.
 
 Running the program again with the same URL presents the same idempotency key,
-derived from the URL's SHA-256,
-and finds the same job, so an interrupted run resumes and fetches nothing
-twice. A timeout or a closed program ends only the wait; `CancelWork` stops the
+derived from the URL's SHA-256, and finds the same job. An interrupted run
+resumes and fetches nothing twice. A timeout or a closed program ends only the wait; `CancelWork` stops the
 job.
 
 The shipped command follows that path:
@@ -205,25 +199,17 @@ directory (`%LOCALAPPDATA%\openabstractions\runtime-v1` on Windows,
 `~/.local/share/openabstractions/runtime-v1` on Linux,
 `~/Library/Application Support/openabstractions/runtime-v1` on macOS, or the
 `--state-dir` an isolated runtime was given), populated only by
-`content-writer@1` commits. A job-service
-download's destination is always its own result document (contract rule
-DL-R36), a location the runtime owns, never that content root, and nothing
-copies one into the other on completion. An application reaches the bytes
-through `LinkResult`, `CopyResult` or `ReadResult`. To make them readable by
-digest through
-[`abstraction-storage`](https://github.com/openabstractions/abstraction-storage)'s
-`content-reader@1`, page them out of `ReadResult` and write them through
-`content-writer@1`'s `Begin`/`Append`/`Commit` yourself; nothing does this for
-you.
+`content-writer@1` commits. A job-service download's destination is its own
+result document, a location the runtime owns (contract rule DL-R36). An
+application reaches the bytes through `LinkResult`, `CopyResult` or
+`ReadResult`. To make them readable by digest through `content-reader@1`, page
+them out of `ReadResult` and write them through `content-writer@1`'s
+`Begin`/`Append`/`Commit`.
 
-The bytes end up hashed twice: once inside the download, proven against the
-request's `Artifact.Digest` before it is reported complete, and again by
-`content-writer@1`'s `Commit`, which independently recomputes the SHA-256 of
-every appended byte and compares it against whatever digest `Begin` declared.
-Because both hashes cover the identical bytes, the download's own already-
-proven digest can be declared at `Begin` without a third, application-side
-hash. `Commit` recomputes and checks the hash itself before it accepts the
-upload, on its own evidence.
+The download proved the request's `Artifact.Digest` before it completed, and
+`content-writer@1`'s `Commit` recomputes the SHA-256 of every appended byte.
+Declare the download's digest at `Begin`; the application needs no hash of its
+own.
 
 ```go
 // store writes a completed download into the content store, where
@@ -277,41 +263,7 @@ func store(ctx context.Context, jobs *facade.JobsClient, id api.RequestIdentity,
 `github.com/openabstractions/abstraction-storage/go/abstraction/storage/content`,
 the same package [the storage README](https://github.com/openabstractions/abstraction-storage#reading-content)
 imports for `content-reader@1` and `content-writer@1`. The bridge needs the
-digest and size at `Begin`, so it serves a download whose request named them.
-
-The file-store examples below are explicitly selected native provider APIs with
-separate lifecycle guarantees. Their historical conformance describes that
-deprecated in-process client. It does not qualify current service packages or
-every platform.
-
-
-**Deprecated in-process client, kept (no removal release is named).** The Go
-client is the in-process download implementation, and the example below runs
-as shown. The Python and C++
-download fetchers were removed on 2026-09-15; the parent project's
-`docs/REMOVED.md` records them.
-No version number is typed on this page: a tag is the only thing that cannot
-drift, so [the tag list](https://github.com/openabstractions/abstraction-download/tags)
-is the answer to "which release".
-
-An interface for downloading a file in which the caller does not choose who
-performs the transfer: this process, a background service on the same machine,
-or another machine on the network.
-
-An application that downloads a large file normally runs the transfer inside
-itself, so the transfer ends when the application does. Windows ships a service
-that keeps transferring after the requesting program exits — the Background
-Intelligent Transfer Service, BITS. Linux and macOS have neither it nor each
-other's answer, and none of the three is reachable through one call an
-application can make on all of them. This module is that call.
-What was asked for, how far it got and who may work on it live in a record on
-disk defined by [abstraction-job](https://github.com/openabstractions/abstraction-job),
-so a transfer one process starts, another process — or another machine — can
-finish.
-
-One module of [Open Abstractions](https://github.com/openabstractions/abstractions),
-the parent project, which holds the scope rules, the method, the measured results
-and the conformance suite that judges implementations of this contract.
+digest and size at `Begin`, and it serves a download whose request named them.
 
 ## Install
 
@@ -324,16 +276,14 @@ Install the runtime first: https://openabstractions.org/adopt.html
 **Go 1.26 or later is required.**
 
 Python and C++ applications use the generated request vocabulary under `py/`
-and `cpp/` through the job service; see Requirements. The Python and C++
-download fetchers were removed on 2026-09-15; the parent project's
-`docs/REMOVED.md` records them.
+and `cpp/` through the job service; see [Requirements](#requirements).
 
 Whether to adopt this at all, what it costs and what is not proven:
 [Adopting](CONTRIBUTING.md#adopting).
 
 ## API
 
-An application uses `Client`, from `download.Open()`.
+The in-process `Client` comes from `download.NewClient(download.DiscoverIn(store))`.
 
 | call | what it does |
 |---|---|
@@ -353,16 +303,16 @@ A **`Spec`** is what to fetch: an `Artifact` (a digest and a size, spelled
 `<algorithm>:<encoded>` as OCI spells it), an ordered list of `Source` locators,
 and a `Sink` naming the destination, where the bytes go. Its shape is
 [Metalink's](https://www.rfc-editor.org/rfc/rfc5854), `priority` lower-first
-included. Sources are typed locators rather than one URL, so a single job can
-name a mirror, an SMB path and a NAS.
+included. Sources are typed locators, and a single job can name a mirror, an
+SMB path and a NAS.
 
 An implementer supplies one of two things. A **`Fetcher`** streams bytes through
 this process and declares which schemes and capabilities it serves. A
 **`Delegator`** hands the job to something that does the work under its own
-account and returns a handle to it. Hashing, resume point, progress, lease
-renewal and the final rename stay in the `Runner` either way — the part of this
-module that claims a record and drives it to delivery — which is what lets one
-implementation finish what another started.
+account and returns a handle to it. The `Runner` claims a record and drives it
+to delivery. Hashing, resume point, progress, lease renewal and the final
+rename stay in the `Runner` either way, and one implementation can finish what
+another started.
 
 Capabilities a caller may require: `resume`, `survives_process_exit`,
 `verifies_content`, `delegates`.
@@ -384,13 +334,8 @@ Experimental. Every OA package carries the release's one version from
   and requiring `survives_process_exit` without a configured NAS delegate is
   refused, not silently downgraded.
 - **Delegating to another machine waits for the remote-runtime path.** The
-  shared-record channel over a UNC path, a mapped drive or a mount was
-  removed in 0.8.0: the job file store refuses a root on a share (CAS-L2),
-  `nas.New` refuses such a store, and a runtime configured with one stops at
-  start (`docs/REMOVED.md` entry 14). Writers on two hosts lost 147 to 149 of
-  2150 updates across the share, and over SMB a record was read 154 s stale
-  by the Windows redirector
-  ([`SMB1.txt`](https://github.com/openabstractions/abstractions/blob/main/docs/results/SMB1.txt)).
+  job file store refuses a root on a share (CAS-L2), `nas.New` refuses such a
+  store, and a runtime configured with one stops at start.
 - **Platforms.** Every published transcript was produced on Windows or Linux;
   no macOS transcript is recorded.
 - **Remote.** An application reaching the download service on another
@@ -411,15 +356,15 @@ standard library only. `cpp/CMakeLists.txt` installs the header-only
 
 and then, in yours:
 
-    find_package(abstraction_download_request 0.8 CONFIG REQUIRED)
+    find_package(abstraction_download_request 0.9 CONFIG REQUIRED)
     target_link_libraries(your_target PRIVATE abstraction::download_request)
 
 `cpp/test/request-package` is an outside consumer of that installed package.
 
 ## For provider implementers and the deprecated in-process client
 
-This is the in-process path: no service, no facade, the Go package called
-directly, through the deprecated in-process client named above.
+This is the deprecated in-process client: the Go package called directly, with
+no service and no facade. It is kept, and no removal release is named.
 
 ```go
 package main
@@ -455,13 +400,12 @@ func main() {
 
 `store` is the same `job.NewFileStore` [the job module's own provider
 implementers section](https://github.com/openabstractions/abstraction-job#for-provider-implementers)
-builds, and `DiscoverIn` builds a `Runner` over it that finds whichever
-delegation hops this machine's configuration names. No service needs to be
-running. On a machine with none configured, it prints `who would fetch this:
-here` and the path the file landed at.
-`Where` names who would take the next job — `here`, `bits`, `nas`, `nobody` — as
-text for a status line, not a value to branch on. Here, unlike the shared
-runtime path, `h.Destination()` names a real path the caller owns.
+builds. `DiscoverIn` builds a `Runner` over it that finds whichever delegation
+hops this machine's configuration names. On a machine with none configured,
+the program prints `who would fetch this: here` and the path the file landed
+at. `Where` names who would take the next job (`here`, `bits`, `nas`,
+`nobody`) as display text for a status line. `h.Destination()` names a path the
+caller owns.
 
 ## Licence
 
@@ -473,6 +417,11 @@ Apache-2.0. See [LICENSE](LICENSE).
 
 Generated from the existing compiled catalogue. [RIGHTS.json](RIGHTS.json) contains the complete action/profile records, disclosure, lifecycle, first-use behavior, selector support and finite bundles.
 
-This projection has no named action definition for Download. Delegated jobs and caller/service ownership retain their existing admission; job, credential and storage actions are listed under their defining layers.
+This reference records compiled receiving support; RIGHTS.json names the compilation context. A connected runtime advertises current availability and selector support. These definitions supply no grant.
+
+| Action | Resource profile | Owning operations | First-use targets | Compiled receiver |
+|---|---|---|---|---|
+| `abstraction.download/operator.read` | `abstraction.rights/legacy-exact-string@1` | `abstraction.download/operator@1#ListDownloads` | `none` | served in compiled context |
+| `abstraction.download/schedule.raise` | `abstraction.rights/legacy-exact-string@1` | `abstraction.download/operator@1#RaiseOperation` | `none` | served in compiled context |
 
 <!-- END GENERATED PERMISSION DEFINITIONS -->

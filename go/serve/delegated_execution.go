@@ -23,6 +23,22 @@ type DelegatedExecution struct {
 
 func (DelegatedExecution) Profile() string { return "download-delegated-request-v1" }
 
+// HonoursPause declares the download kind pausable when every configured
+// delegate can suspend and resume a transfer it holds. The runner fails a
+// delegated job whose delegate cannot (JOB-I10), and one such delegate makes
+// the kind unpausable here (JOB-A21).
+func (e DelegatedExecution) HonoursPause(kind string) bool {
+	if kind != download.Kind {
+		return false
+	}
+	for _, d := range e.Delegators {
+		if _, ok := d.(download.Suspendable); !ok {
+			return false
+		}
+	}
+	return true
+}
+
 // Delegated storage, including NAS, has no local collection authority here.
 func (DelegatedExecution) OperationTmpNames(*job.Record) (string, string, error) {
 	return "", "", acceptanceprovider.ErrResultNotNamed
@@ -55,7 +71,7 @@ func (e DelegatedExecution) RecoveryGuarantees() []string {
 // CheckAdmission checks that one configured adapter can take the requested
 // source and every execution guarantee together. The receiving service still
 // decides its own credential and authorization admission after handoff.
-func (e DelegatedExecution) CheckAdmission(scope, kind string, raw []byte, required []string) (api.AcceptanceOutcome, string) {
+func (e DelegatedExecution) CheckAdmission(_ context.Context, scope, kind string, raw []byte, required []string) (api.AcceptanceOutcome, string) {
 	if slices.Contains(required, ScopedCredentialGuarantee) {
 		return api.AcceptanceOutcomeInvalid, "delegated execution does not preserve scoped credential authorization"
 	}
@@ -83,8 +99,8 @@ func (e DelegatedExecution) CheckAdmission(scope, kind string, raw []byte, requi
 
 // CheckSubjectAdmission keeps adapter eligibility with this profile. The
 // receiving delegate decides credential authority after handoff.
-func (e DelegatedExecution) CheckSubjectAdmission(binding acceptanceprovider.Binding, kind string, raw []byte, required []string) (api.AcceptanceOutcome, string) {
-	return e.CheckAdmission(binding.Scope, kind, raw, required)
+func (e DelegatedExecution) CheckSubjectAdmission(ctx context.Context, binding acceptanceprovider.Binding, kind string, raw []byte, required []string) (api.AcceptanceOutcome, string) {
+	return e.CheckAdmission(ctx, binding.Scope, kind, raw, required)
 }
 
 // Preparation is deterministic and performs no external submission. Adapter

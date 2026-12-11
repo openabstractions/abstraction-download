@@ -35,6 +35,18 @@ func (HTTPExecution) DeriveLabel(kind string, spec []byte) string {
 	return sourceLabel(input.Sources[0].Locator)
 }
 
+var _ acceptanceprovider.ExtensionDeclarer = HTTPExecution{}
+
+// SubmitExtensions names the record extensions an app may set when it submits
+// a download: schedule@1, whose class orders the download's start
+// [DL-R52, JOB-A20]. A class the runner cannot read reads as normal.
+func (HTTPExecution) SubmitExtensions(kind string) []string {
+	if kind != download.Kind {
+		return nil
+	}
+	return append([]string(nil), request.SubmitExtensions...)
+}
+
 func sourceLabel(locator string) string {
 	u, err := url.Parse(locator)
 	if err != nil || u.Hostname() == "" {

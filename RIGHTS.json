@@ -9,6 +9,55 @@
     "application_logs": true
   },
   "coverage": "This projection has no named action definition for Download. Delegated jobs and caller/service ownership retain their existing admission; job, credential and storage actions are listed under their defining layers.",
-  "definitions": [],
+  "definitions": [
+    {
+      "definition": {
+        "action": "abstraction.download/operator.read",
+        "owner_contract": "abstraction.download/operator@1",
+        "operations": [
+          "abstraction.download/operator@1#ListDownloads"
+        ],
+        "resource_profile": "abstraction.rights/legacy-exact-string@1",
+        "resource_type": "string (legacy exact resource)",
+        "enforced_by": [
+          "abstraction.download/operator@1"
+        ],
+        "disclosure": "Read every app's downloads with the app that asked for each.",
+        "lifecycle": "All programs' downloads in the receiving account; no host, locator, credential name or path.",
+        "first_use": "none",
+        "served": true
+      },
+      "label": "abstraction.download/operator.read",
+      "supported_selectors": [],
+      "first_use_selectors": [],
+      "collection": "All programs' downloads in the receiving account; no host, locator, credential name or path.",
+      "all_effect": "",
+      "request_type": "string (legacy exact resource)"
+    },
+    {
+      "definition": {
+        "action": "abstraction.download/schedule.raise",
+        "owner_contract": "abstraction.download/operator@1",
+        "operations": [
+          "abstraction.download/operator@1#RaiseOperation"
+        ],
+        "resource_profile": "abstraction.rights/legacy-exact-string@1",
+        "resource_type": "string (legacy exact resource)",
+        "enforced_by": [
+          "abstraction.download/operator@1"
+        ],
+        "disclosure": "Move any app's download ahead of other apps' as interactive.",
+        "lifecycle": "Any download in the receiving account; a raise outlives a restart and cannot be lowered.",
+        "first_use": "none",
+        "served": true
+      },
+      "label": "abstraction.download/schedule.raise",
+      "supported_selectors": [],
+      "first_use_selectors": [],
+      "collection": "Any download in the receiving account; a raise outlives a restart and cannot be lowered.",
+      "all_effect": "",
+      "request_type": "string (legacy exact resource)"
+    }
+  ],
   "bundles": []
 }

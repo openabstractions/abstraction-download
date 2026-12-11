@@ -14,8 +14,9 @@ import (
 	"github.com/openabstractions/abstraction-job/go/acceptanceprovider"
 )
 
-// admissionCheckBudget bounds one admission check of all of a request's
-// credentials.
+// admissionCheckBudget bounds one credential recheck of accepted work, which
+// runs with no caller waiting (execution). An admission check at Submit runs
+// within the submitting call's own context.
 const admissionCheckBudget = 10 * time.Second
 
 // outcomeWord is the shape of an applier outcome placed in a reason.
@@ -37,7 +38,8 @@ const credentialNotPermitted = "not_permitted"
 // credential, a request preparation would refuse anyway, and an applier
 // without an original checker are admitted here on credentials@1. The scoped
 // route requires its checker and the receiving boundary's subject.
-func (e HTTPExecution) CheckAdmission(scope, kind string, raw []byte, required []string) (api.AcceptanceOutcome, string) {
+// ctx is the Submit call's context, which bounds every check.
+func (e HTTPExecution) CheckAdmission(ctx context.Context, scope, kind string, raw []byte, required []string) (api.AcceptanceOutcome, string) {
 	if outcome, reason := schemeRefusal(kind, raw); outcome != 0 {
 		return outcome, reason
 	}
@@ -57,12 +59,12 @@ func (e HTTPExecution) CheckAdmission(scope, kind string, raw []byte, required [
 	if !ok {
 		return 0, ""
 	}
-	return checkCredentialsAdmission(kind, raw, required, func(ctx context.Context, name, host string) error {
+	return checkCredentialsAdmission(ctx, kind, raw, required, func(ctx context.Context, name, host string) error {
 		return checker.CheckCredential(ctx, scope, name, host)
 	})
 }
 
-func (e HTTPExecution) CheckSubjectAdmission(binding acceptanceprovider.Binding, kind string, raw []byte, required []string) (api.AcceptanceOutcome, string) {
+func (e HTTPExecution) CheckSubjectAdmission(ctx context.Context, binding acceptanceprovider.Binding, kind string, raw []byte, required []string) (api.AcceptanceOutcome, string) {
 	if outcome, reason := schemeRefusal(kind, raw); outcome != 0 {
 		return outcome, reason
 	}
@@ -79,7 +81,7 @@ func (e HTTPExecution) CheckSubjectAdmission(binding acceptanceprovider.Binding,
 				return api.AcceptanceOutcomeUnavailable, "credential:unavailable:subject"
 			}
 			checker := e.Credentials.(ScopedSubjectCredentialChecker)
-			return checkCredentialsAdmission(kind, raw, required, func(ctx context.Context, name, host string) error {
+			return checkCredentialsAdmission(ctx, kind, raw, required, func(ctx context.Context, name, host string) error {
 				return checker.CheckScopedSubjectCredential(ctx, *binding.Subject, name, host)
 			})
 		}
@@ -91,12 +93,12 @@ func (e HTTPExecution) CheckSubjectAdmission(binding acceptanceprovider.Binding,
 		}
 		return 0, ""
 	}
-	return checkCredentialsAdmission(kind, raw, required, func(ctx context.Context, name, host string) error {
+	return checkCredentialsAdmission(ctx, kind, raw, required, func(ctx context.Context, name, host string) error {
 		return checker.CheckSubjectCredential(ctx, *binding.Subject, name, host)
 	})
 }
 
-func checkCredentialsAdmission(kind string, raw []byte, required []string, check func(context.Context, string, string) error) (api.AcceptanceOutcome, string) {
+func checkCredentialsAdmission(ctx context.Context, kind string, raw []byte, required []string, check func(context.Context, string, string) error) (api.AcceptanceOutcome, string) {
 	if kind != download.Kind || !requiresCredentials(required) {
 		return 0, ""
 	}
@@ -104,8 +106,6 @@ func checkCredentialsAdmission(kind string, raw []byte, required []string, check
 	if err != nil {
 		return 0, ""
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), admissionCheckBudget)
-	defer cancel()
 	checked := map[[2]string]bool{}
 	for _, source := range input.Sources {
 		if source.Credential == "" || !credentialName.MatchString(source.Credential) {

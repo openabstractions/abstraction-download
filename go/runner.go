@@ -6,15 +6,20 @@ import (
 	"errors"
 	"fmt"
 	"hash"
+	"hash/fnv"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/openabstractions/abstraction-download/go/internal/sinkcheck"
 	"github.com/openabstractions/abstraction-download/go/netcost"
+	identity "github.com/openabstractions/abstraction-identity"
 	job "github.com/openabstractions/abstraction-job/go"
 	"github.com/openabstractions/abstraction-resource/go/wake"
 	contentdigest "github.com/openabstractions/abstraction-storage/go/digest"
@@ -118,6 +123,17 @@ type Runner struct {
 	// own lease expire and be adopted as an orphan while still running.
 	PersistInterval time.Duration
 
+	// SegmentFloor is the artifact size from which ranges are fetched in
+	// adaptive segments: from 4 connections up to 16, within the per-host
+	// cap, with free connections splitting the widest range still arriving
+	// [DL-R55]. Connections sets the count below it, and Connections of one
+	// keeps every artifact in one stream. Zero means DefaultSegmentFloor,
+	// 256 MiB.
+	SegmentFloor int64
+	// SegmentWindow is how long each throughput measurement of the segment
+	// count runs. Zero means DefaultSegmentWindow, 2 s.
+	SegmentWindow time.Duration
+
 	// Connections is how many ranges of one artifact this owner fetches at once.
 	// One is the old behaviour exactly: one connection, appending, hashing as it
 	// writes. Anything above one is still ONE owner holding ONE lease — see
@@ -143,10 +159,18 @@ type Runner struct {
 	// five minutes while the second sat finished on disk behind a 3.8 GB third.
 	DeliverEach bool
 
-	// Workers bounds how many jobs Adopt runs at once. Zero means
-	// DefaultWorkers. Each job still runs under its own claim and lease, so a
-	// small file finishes while a large one is still transferring.
+	// Workers fixes how many jobs Adopt runs at once. Zero lets the pool
+	// adapt between PoolMin and PoolMax jobs with the total throughput
+	// [DL-R58]. Each job still runs under its own claim and lease, so a small
+	// file finishes while a large one is still transferring.
 	Workers int
+	// PoolWindow is how long the adaptive pool measures between decisions.
+	// Zero means DefaultPoolWindow.
+	PoolWindow time.Duration
+	// SpaceAboveFloor reports how many bytes the volume holding folder has
+	// above the disk's floor (DL-R45), and whether it could tell. The
+	// adaptive pool falls back to PoolMin near the floor. Nil never does.
+	SpaceAboveFloor func(folder string) (int64, bool)
 
 	// Archive is checked before the sources of a job that names its SHA-256,
 	// and keeps a copy of what the sources delivered [DL-R44]. Nil checks
@@ -157,6 +181,99 @@ type Runner struct {
 	// is asked for a known size's remaining bytes before writing, and for each
 	// floorStep bytes of a stream whose size is unknown [DL-R45].
 	CheckWriteSpace func(folder string, additional int64) error
+
+	// Classes are the classes the runtime set for accepted jobs, ahead of each
+	// record's own schedule@1 [DL-R46]. Nil uses the records' alone.
+	Classes *Classes
+	// Raises are the person's raises whose records do not carry them yet
+	// (DL-O3). Nil keeps none; a record's own raise still counts.
+	Raises *Raises
+	// raisedRecords are the jobs a look found raised in their records,
+	// outside their app's four interactive jobs [DL-R52].
+	raisedRecords sync.Map
+	// AppOf names the app that submitted job id, for fairness between apps
+	// [DL-R47]. Nil, or an empty answer, puts the job with every other job
+	// whose app is unknown.
+	AppOf func(id string) string
+	// AccountOf names the account of the app that submitted job id: the
+	// account whose named credentials the job's requests carry. A host's
+	// 429 holds one credential of one account [DL-R53]. Nil, or an empty
+	// answer, names this process's own account.
+	AccountOf func(id string) string
+
+	// Proven learns of each file this runner proved against a SHA-256 and
+	// delivered to its final path, from the sources or the archive
+	// [DL-R51]. It must return at once and never fails the job: the runtime
+	// queues the file for OA's model packer. Nil tells nobody.
+	Proven func(ProvenDelivery)
+
+	// Logf writes one line to the runtime's log, such as an app's interactive
+	// job read as normal [DL-R52]. Nil writes nothing.
+	Logf func(format string, args ...any)
+
+	// capped remembers jobs already logged as read normal past an app's
+	// interactive bound, so each writes one line [DL-R52].
+	capped sync.Map
+	// accounts caches AccountOf, which a job never changes.
+	accounts sync.Map
+
+	// OwnerOf names the program and account the job provider authenticated
+	// as job id's owner. A job takes another job's proven file when both
+	// have the same owner, or when it meets the file's provenance [DL-R54].
+	// Nil gives every job the same unnamed owner, which rule 1 never
+	// matches.
+	OwnerOf func(id string) identity.Subject
+	// AccountKey is the archive key of owner's account: the runtime's own
+	// account through LocalAccountKey, or the machine service's key for each
+	// account. It tags the credential bounds the archive keeps, so only that
+	// account on that machine meets them [DL-R54]. Nil, or false, tags
+	// nothing, and credentialed bytes in the archive are reused by no job.
+	AccountKey func(owner identity.Subject) ([]byte, bool)
+	// CheckCredential reports, without reading a secret, whether job id may
+	// apply src's credential to host now: the applier's Check. A job takes
+	// bytes fetched with a credential only while it allows the job's own
+	// source naming it [DL-R54]. Nil allows every job this runner runs.
+	CheckCredential func(id string, src Source, host string) error
+
+	// OrdersSources reports that job id is a request OA built itself:
+	// Setup, Catalog and model downloads, submitted by one of OA's own
+	// programs. Its sources are tried by their measured rate and health,
+	// and the archive goes after them when it is clearly slower [DL-R56].
+	// Nil orders no job: every job keeps its own order [DL-S15].
+	OrdersSources func(id string) bool
+	// ClassifyModelMember recognizes the runtime's accepted offer or
+	// compiled model-owner digest (DL-R61). A nil lookup confirms nothing.
+	ClassifyModelMember func(context.Context, string, Artifact) (ModelArchiveMember, error)
+
+	// Live is the live rate, ETA and waiting word of each job this
+	// runner holds or schedules, for the service's observation [DL-R59,
+	// DL-R60]. Nil keeps them in a status of the runner's own.
+	Live      *LiveDownloads
+	ownStatus atomic.Pointer[LiveDownloads]
+
+	// moved counts every byte this runner's transfers wrote, for the
+	// adaptive pool [DL-R58].
+	moved atomic.Int64
+	// jobs is the adaptive pool, made on first use.
+	jobs     *pool
+	poolOnce sync.Once
+	// workFolder is the folder a managed job last wrote its partial in.
+	workFolder atomic.Value
+	// hashes keeps the rolling hash of single streams this process
+	// stopped, so a resume continues it in place of reading the prefix
+	// again [DL-R2].
+	hashes hashStates
+
+	// serverWaits holds, per job id, the time its last attempt's host asked
+	// for no request before [DL-R49].
+	serverWaits sync.Map
+	// apps caches AppOf, and owners OwnerOf, which a job never changes.
+	apps   sync.Map
+	owners sync.Map
+	// marks holds each running job's provenance marks [DL-R54].
+	marks sync.Map
+	// joinChecks keeps credential Checks for join decisions briefly.
+	joinChecks credentialCheckCache
 }
 
 func NewRunner(store job.Store, owner string) *Runner {
@@ -185,6 +302,8 @@ func (r *Runner) Run(ctx context.Context, id string) error {
 		return err
 	}
 	epoch := rec.Lease.Epoch
+	// The job's requests carry its account's credentials [DL-R53].
+	ctx = withAccount(ctx, r.accountOf(id))
 	holder := r.Wake
 	if holder == nil {
 		holder = resourceWakeHolder{}
@@ -194,7 +313,20 @@ func (r *Runner) Run(ctx context.Context, id string) error {
 	}
 	defer job.KeepAwakeVia(holder, r.Store, rec).Release()
 
-	if err := r.run(ctx, rec, epoch); err != nil {
+	defer r.forgetJob(id)
+	// The job's live rate is measured from its bytes, and the host waits
+	// its requests meet name what holds it [DL-R59, DL-R60].
+	status := r.status()
+	meter := status.begin(id, rec.Progress.Done, rec.Progress.Total)
+	ctx = withHostWait(ctx, func(word string) { status.hold(id, word) })
+	err = r.run(ctx, rec, epoch)
+	meter.stop(status.clock())
+	if err == nil || Permanent(err) {
+		status.end(id)
+		// A job that ended keeps no raise, however it ended (DL-O3).
+		r.Raises.settle(id)
+	}
+	if err != nil {
 		// A stopped host leaves work immediately recoverable. Its lifetime
 		// ending supplies no evidence that the source needs retry backoff.
 		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
@@ -223,6 +355,11 @@ func (r *Runner) Run(ctx context.Context, id string) error {
 		}
 		if r.Terminal != nil && r.Terminal(err) {
 			err = Terminal(err)
+		}
+		// A host that asked for a wait decides when this job is tried
+		// again, in place of the backoff [DL-R49].
+		if until := serverWait(err); !until.IsZero() {
+			r.serverWaits.Store(id, until)
 		}
 		_, wrote := r.Store.Update(id, epoch, func(rr *job.Record) error {
 			clearWaiting(rr)
@@ -301,6 +438,8 @@ func (r *Runner) run(ctx context.Context, rec *job.Record, epoch int64) error {
 	if err != nil {
 		return err
 	}
+	// A declared size is the live total before any byte moves [DL-R59].
+	r.meterOf(rec.ID).setTotal(spec.Artifact.Size)
 	if spec.ArchiveOnly && (!r.archiveRestore || !validArchiveRestore(rec.ID, spec)) {
 		return Terminal(errors.New("download: invalid private archive restore"))
 	}
@@ -317,8 +456,26 @@ func (r *Runner) run(ctx context.Context, rec *job.Record, epoch int64) error {
 	// record names. On the machine that adopts a delegated job that is the
 	// delegate's own earlier delivery, which the submitter cannot see and the
 	// record therefore cannot name.
+	//
+	// Only the files this job may take are offered, and each source that may
+	// deliver bytes is recorded before it is opened [DL-R54].
+	for i := range spec.Sources {
+		spec.Sources[i].index = i + 1
+	}
+	recordSpec := spec
+	recordSpec.Sources = slices.Clone(spec.Sources)
+	// OA tries the sources of a request it built itself by their measured
+	// rate and health; an app's own order is kept [DL-S15, DL-R56].
+	if r.ordersSources(rec.ID) {
+		spec.Sources = orderSources(spec.Sources)
+	}
+	sources, hints := reuseSources(spec.Sources)
+	spec.Sources = sources
+	marks := r.startMarks(rec, recordSpec, epoch)
+	defer r.marks.Delete(rec.ID)
+	var storeCopies []Source
 	if !spec.ArchiveOnly {
-		spec.Sources = append(proven(r.Store, spec.Artifact.Digest, rec.ID), spec.Sources...)
+		storeCopies = append(r.provenFor(rec, spec), hints...)
 	}
 
 	// A network constraint is evaluated before anything is opened, and its
@@ -334,29 +491,61 @@ func (r *Runner) run(ctx context.Context, rec *job.Record, epoch int64) error {
 	// upgrade released the work and its successor waited out a minute of
 	// backoff for a failure from two attempts before [JOB-B2]. The failure
 	// that ends this attempt, if any, is recorded again when it ends.
-	if Waiting(rec) != "" || LastFailure(rec) != nil {
+	r.serverWaits.Delete(rec.ID)
+	// A class the runtime set is written into the record under this lease,
+	// so a restarted runtime reads it from the record [DL-R46].
+	class, classSet := r.Classes.get(rec.ID)
+	classSet = classSet && class != ClassOf(rec)
+	// A raise the runtime keeps goes into the record under this lease too,
+	// and the runtime then forgets it [DL-O3].
+	raise := r.Raises.Has(rec.ID) && !Raised(rec)
+	if Waiting(rec) != "" || LastFailure(rec) != nil || classSet || raise {
 		if _, err := r.Store.Update(rec.ID, epoch, func(rr *job.Record) error {
 			clearWaiting(rr)
 			clearFailure(rr)
+			if classSet {
+				SetClass(rr, class)
+			}
+			if raise {
+				setRaised(rr)
+			}
 			return nil
 		}); err != nil {
 			return err
 		}
+	}
+	if raise || Raised(rec) {
+		r.Raises.settle(rec.ID)
 	}
 
 	// The record's paths may be relative to the store, which is what lets the
 	// same record be worked on by this machine or by a NAS that mounts the store
 	// somewhere else entirely. Resolve once, here, and everything below deals in
 	// paths that are real on this machine.
-	partial, final, err := LocalSink(r.Store, rec.ID, spec.Sink)
-	if err != nil {
-		return err
+	partial, final, resolveErr := LocalSink(r.Store, rec.ID, spec.Sink)
+	// Network admission and a standing-authorized record write may wait.
+	// Read the checked sink evidence after them, before any sink changes.
+	checkSink := sinkcheck.LegacySinkCheck(ctx, rec.ID, spec.Sink.Partial, spec.Sink.Final)
+	checkedSink := false
+	if checkSink != nil {
+		if checkedSink, err = checkSink(); err != nil {
+			return err
+		}
+	}
+	if resolveErr != nil {
+		return resolveErr
 	}
 	if err := r.refuseUnportableSink(spec.Sink); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(partial), 0o755); err != nil {
-		return err
+	if !checkedSink {
+		if err := os.MkdirAll(filepath.Dir(partial), 0o755); err != nil {
+			return err
+		}
+	}
+	r.cleanReuseStages(ctx, rec.ID, partial, epoch)
+	if managedSink(rec, spec) {
+		r.workFolder.Store(filepath.Dir(partial))
 	}
 	spaceCheck := r.managedSpaceCheck(rec, spec)
 	if spaceCheck != nil {
@@ -373,12 +562,20 @@ func (r *Runner) run(ctx context.Context, rec *job.Record, epoch int64) error {
 	// until the end; a mismatch then restarts from zero instead of ending the job.
 	resumed := rec.Progress.Done > 0
 	var (
-		total  int64
-		got    string
-		seen   Validators
-		ranged bool
+		total       int64
+		got         string
+		seen        Validators
+		ranged      bool
+		stage       *reuseFile
+		reuseFailed bool
+		prior       reusePartial
 	)
-	archived, filled, err := r.fromArchive(ctx, rec, spec, epoch, partial)
+	archived, filled, kept, err := r.fromArchive(ctx, rec, spec, epoch, partial)
+	if kept {
+		// The sources continue bytes the archive copied; a mismatch then
+		// restarts from zero, as any resumed prefix does [DL-R40, DL-R57].
+		resumed = true
+	}
 	switch {
 	case err != nil:
 	case filled:
@@ -389,7 +586,20 @@ func (r *Runner) run(ctx context.Context, rec *job.Record, epoch int64) error {
 	case spec.ArchiveOnly:
 		err = Terminal(ErrArchiveRestoreUnavailable)
 	default:
-		total, got, seen, ranged, err = r.transfer(gctx, rec, spec, epoch, partial, intent)
+		if len(storeCopies) > 0 {
+			prior = observeReusePartial(ctx, r.Store, rec.ID, partial)
+		}
+		stage, err = r.placeProven(gctx, rec, spec, epoch, partial, storeCopies)
+		reuseFailed = err != nil
+		defer r.closeReuseFile(rec.ID, stage)
+		if fencing(err) || errors.Is(err, job.ErrNotFound) || errors.Is(err, ErrStalled) {
+			return err
+		}
+		if stage != nil {
+			total, got = stage.size, stage.digest
+		} else if err == nil {
+			total, got, seen, ranged, err = r.transfer(gctx, rec, spec, epoch, partial, intent)
+		}
 	}
 	if fence := finishIntentWatch(); fence != nil {
 		return fence
@@ -410,10 +620,12 @@ func (r *Runner) run(ctx context.Context, rec *job.Record, epoch int64) error {
 	if err != nil {
 		// The parallel path's total counts ranges and is no prefix; its range
 		// set is already recorded by progress.record.
-		if !ranged {
-			r.keepProven(rec.ID, epoch, total, seen)
+		if !reuseFailed {
+			if !ranged {
+				r.keepProven(rec.ID, epoch, total, seen)
+			}
+			removeEmptyPartial(partial)
 		}
-		removeEmptyPartial(partial)
 		if gate.held() || errors.Is(err, ErrWaiting) {
 			if (gate != nil && gate.unavailable.Load()) || errors.Is(err, ErrNetworkUnavailable) {
 				return ErrNetworkUnavailable
@@ -471,7 +683,44 @@ func (r *Runner) run(ctx context.Context, rec *job.Record, epoch int64) error {
 		}
 	}
 
-	if err := deliverWithSpaceCheck(partial, final, total, spaceCheck); err != nil {
+	var member ModelArchiveMember
+	var bounds []Bound
+	if archive, ok := r.Archive.(ModelKeepArchive); ok && !filled && stage == nil {
+		artifact := Artifact{Digest: spec.Artifact.Digest, Size: total}
+		member, err = r.modelArchiveMember(ctx, rec.ID, artifact)
+		if err == nil && member != ModelArchiveUnconfirmed {
+			bounds = r.stampAccount(rec.ID, spec.Artifact.Digest, marks.bounds(recordSpec))
+			stageCtx, keep := r.keep(ctx, rec.ID, epoch)
+			stageIntent := r.watchRunIntent(stageCtx, rec.ID, epoch, intent, stop)
+			err = archive.StageModelKeep(stageCtx, rec.ID, partial, artifact.Digest, total, bounds,
+				member == ModelArchivePinned, cloneInto, r.CheckWriteSpace, func(int64) { keep.beat() })
+			if fence := errors.Join(stageIntent(), keep.stop()); fence != nil {
+				return errors.Join(err, fence)
+			}
+			if want := asked.Load(); want != nil {
+				return r.honour(*want, rec.ID, epoch)
+			}
+		}
+		if err != nil {
+			if syncErr := syncPath(partial); syncErr != nil {
+				return errors.Join(err, syncErr)
+			}
+			r.keepProven(rec.ID, epoch, total, seen)
+			if errors.Is(err, ErrDiskFloor) {
+				return fmt.Errorf("model archive staging waits for local disk space: %v", err)
+			}
+			return err
+		}
+	}
+	if stage != nil {
+		want, err := r.deliverReuse(ctx, rec.ID, epoch, stage, final, spaceCheck, checkSink)
+		if err != nil {
+			return err
+		}
+		if want != job.WantRun {
+			return r.honour(want, rec.ID, epoch)
+		}
+	} else if err := deliverWithSpaceCheck(partial, final, total, spaceCheck, checkSink); err != nil {
 		return err
 	}
 
@@ -486,12 +735,71 @@ func (r *Runner) run(ctx context.Context, rec *job.Record, epoch int64) error {
 		rr.State = job.StateTransferred
 		clearFailure(rr)
 		clearWaiting(rr)
+		marks.record(rr)
 		return setCheckpoint(rr, Checkpoint{VerifiedPrefix: total, Validators: seen})
 	})
-	if err == nil && !filled && r.Archive != nil && spec.Artifact.Digest != "" {
-		r.Archive.Keep(rec.ID, final, spec.Artifact.Digest)
+	if err == nil && member == ModelArchiveUnconfirmed {
+		bounds = r.stampAccount(rec.ID, spec.Artifact.Digest, marks.bounds(recordSpec))
+	}
+	if err == nil && stage != nil {
+		r.removeReusedPartial(rec.ID, prior)
+	}
+	if err == nil && member == ModelArchiveUnconfirmed && !filled && r.Archive != nil && spec.Artifact.Digest != "" {
+		if bounded, ok := r.Archive.(BoundedArchive); ok {
+			bounded.KeepBounded(rec.ID, final, spec.Artifact.Digest, bounds)
+		} else {
+			r.Archive.Keep(rec.ID, final, spec.Artifact.Digest)
+		}
+	}
+	if err == nil {
+		r.tellProven(rec.ID, final, spec.Artifact.Digest, total, bounds, member)
 	}
 	return err
+}
+
+// ModelArchiveMember names the runtime's trusted source of DL-R61 membership.
+type ModelArchiveMember uint8
+
+const (
+	ModelArchiveUnconfirmed ModelArchiveMember = iota
+	ModelArchivePinned
+	ModelArchiveAcceptedOffer
+)
+
+func (r *Runner) modelArchiveMember(ctx context.Context, id string, artifact Artifact) (ModelArchiveMember, error) {
+	if r.ClassifyModelMember == nil || !contentdigest.Valid(artifact.Digest) {
+		return ModelArchiveUnconfirmed, nil
+	}
+	return r.ClassifyModelMember(ctx, id, artifact)
+}
+
+// ProvenDelivery is a file a runner proved and delivered: the job Operation,
+// the absolute Path it was delivered to, its "sha256:" Digest and Size, and
+// the App that submitted the job when the runner knows it [DL-R51]. Bounds
+// is the provenance the archive keeps with a copy of these bytes [DL-R54];
+// empty is open.
+type ProvenDelivery struct {
+	Operation string
+	Path      string
+	Digest    string
+	Size      int64
+	App       string
+	Bounds    []Bound
+	// ModelMember carries the same decision that selected the archive writer.
+	ModelMember ModelArchiveMember
+}
+
+// tellProven gives Proven a delivered file whose digest is a SHA-256. A
+// Proven that panics is recovered: the job's outcome is already written.
+func (r *Runner) tellProven(id, final, digest string, size int64, bounds []Bound, member ModelArchiveMember) {
+	if r.Proven == nil || !strings.HasPrefix(digest, "sha256:") || !filepath.IsAbs(final) {
+		return
+	}
+	defer func() {
+		//unchecked: a hook that panicked learns nothing more; the delivered job stands
+		recover()
+	}()
+	r.Proven(ProvenDelivery{Operation: id, Path: final, Digest: digest, Size: size, App: r.appOf(id), Bounds: slices.Clone(bounds), ModelMember: member})
 }
 
 func (r *Runner) managedSpaceCheck(rec *job.Record, spec Spec) func(string, int64) error {
@@ -596,6 +904,7 @@ func (r *Runner) transfer(ctx context.Context, rec *job.Record, spec Spec, epoch
 			}); err != nil {
 				return 0, "", seen, ranged, err
 			}
+			r.meterOf(rec.ID).restart(0)
 			if check := r.managedSpaceCheck(rec, spec); check != nil {
 				if err := truncate(partial, 0); err != nil {
 					return 0, "", seen, ranged, err
@@ -640,6 +949,15 @@ func (r *Runner) stream(ctx context.Context, rec *job.Record, spec Spec, epoch i
 		return 0, "", seen, err
 	}
 
+	// A single stream this process stopped, such as one paused, left its
+	// rolling hash over exactly its proven prefix. It is taken before the
+	// file is touched, and only while the file is the one the stream closed
+	// [DL-R2].
+	var resumedHash hash.Hash
+	if plan.oneStream() && plan.Have.VerifiedPrefix() == plan.Have.Total() {
+		resumedHash = r.hashes.take(rec.ID, partial, plan.Have.VerifiedPrefix(), plan.Validators)
+	}
+
 	// Cut the partial back to the highest proven offset, not to the byte the
 	// next request starts at. Those were the same number while progress was a
 	// prefix and are not the same number now: cutting at the resume point would
@@ -672,8 +990,10 @@ func (r *Runner) stream(ctx context.Context, rec *job.Record, spec Spec, epoch i
 	// rolling hash over that order is not the artifact's digest and never will
 	// be. That plan hashes the finished file instead, in transfer.
 	rolling := plan.oneStream()
-	h := sha256.New()
-	if rolling && proven.VerifiedPrefix() > 0 {
+	var h hash.Hash = sha256.New()
+	if rolling && resumedHash != nil {
+		h = resumedHash
+	} else if rolling && proven.VerifiedPrefix() > 0 {
 		// Local CPU work proportional to the file, with nothing to report to
 		// the store. A 40 GB partial re-read at disk speed is minutes and the
 		// lease claimed a moment ago lasts thirty seconds, so the first
@@ -681,7 +1001,7 @@ func (r *Runner) stream(ctx context.Context, rec *job.Record, spec Spec, epoch i
 		// while this owner sat reading its own file. Hold it on a timer, fed by
 		// the read itself.
 		hctx, keep := r.keep(ctx, rec.ID, epoch)
-		err := hashPrefix(hctx, partial, proven.VerifiedPrefix(), h, keep.beat)
+		err := readPrefixHash(hctx, partial, proven.VerifiedPrefix(), h, keep.beat)
 		if ferr := keep.stop(); ferr != nil {
 			return 0, "", seen, ferr
 		}
@@ -759,6 +1079,14 @@ func (r *Runner) stream(ctx context.Context, rec *job.Record, spec Spec, epoch i
 			rr.Progress.UpdatedAt = job.At(time.Now())
 			return setCheckpoint(rr, Checkpoint{Verified: proven, Validators: seen})
 		})
+		// The rolling hash over exactly the checkpointed prefix is kept, so
+		// this process resumes the stream without reading the prefix again
+		// [DL-R2].
+		if rolling && checkpointErr == nil && proven.VerifiedPrefix() == proven.Total() {
+			r.hashes.keep(rec.ID, partial, h, proven.VerifiedPrefix(), seen)
+		} else {
+			r.hashes.forget(rec.ID)
+		}
 		// A requested stop reports a failed checkpoint as its result. A failure
 		// keeps its own error, which carries the retry decision.
 		if checkpointErr != nil && ctx.Err() != nil && errors.Is(err, ctx.Err()) {
@@ -780,6 +1108,10 @@ type acceptedBytes struct {
 	w    io.Writer
 	n    *atomic.Int64
 	beat func()
+	// total is the runner's count of bytes written, for its pool [DL-R58].
+	total *atomic.Int64
+	// meter is the job's live rate [DL-R59].
+	meter *rateMeter
 }
 
 // managedWriteLimit bounds an opted-in stream even when its final range is
@@ -825,6 +1157,10 @@ func (w *floorWriter) Write(p []byte) (int, error) {
 func (c acceptedBytes) Write(p []byte) (int, error) {
 	written, err := c.w.Write(p)
 	c.n.Add(int64(written))
+	if c.total != nil {
+		c.total.Add(int64(written))
+	}
+	c.meter.add(int64(written))
 	if written > 0 && c.beat != nil {
 		c.beat()
 	}
@@ -1007,6 +1343,7 @@ func (r *Runner) fetch(ctx context.Context, rec *job.Record, spec Spec, epoch in
 		from = 0
 		to = 0
 		onDisk.Store(0)
+		r.meterOf(rec.ID).restart(0)
 		restarted = true
 		*proven = nil
 		*seen = Validators{}
@@ -1071,7 +1408,7 @@ func (r *Runner) fetch(ctx context.Context, rec *job.Record, spec Spec, epoch in
 		if rolling {
 			w = io.MultiWriter(f, h)
 		}
-		w = acceptedBytes{w: w, n: &onDisk, beat: beat}
+		w = acceptedBytes{w: w, n: &onDisk, beat: beat, total: &r.moved, meter: r.meterOf(rec.ID)}
 		if r.managedSpaceCheck(rec, spec) != nil {
 			w = managedWriteLimit{w: w, remaining: func() int64 { return spec.Artifact.Size - from - onDisk.Load() }}
 		}
@@ -1089,6 +1426,7 @@ func (r *Runner) fetch(ctx context.Context, rec *job.Record, spec Spec, epoch in
 		report := func(written, total int64, quiet bool) {
 			at := from + written
 			latestTotal = total
+			r.meterOf(rec.ID).setTotal(total)
 			// Bytes OR time, whichever comes first. The byte threshold
 			// keeps a fast link from writing the record constantly; the
 			// interval keeps a slow one from never writing it at all. A
@@ -1177,6 +1515,11 @@ func (r *Runner) fetch(ctx context.Context, rec *job.Record, spec Spec, epoch in
 				lost = rerr
 				dropped()
 			}
+		}
+		// The source is recorded as one that may deliver bytes before it is
+		// opened [DL-R54].
+		if err := r.marksFor(rec.ID).mark(src); err != nil {
+			return proven.VerifiedPrefix(), restarted, err
 		}
 		stopQuiet := r.persistOnTimer(&mu, func() {
 			// Bytes the file accepted are in the kernel; report's Sync makes them
@@ -1269,18 +1612,42 @@ const (
 // Only a job that recorded a failure waits. An owner that was killed never got
 // to write one, so the crash-and-resume case — the case this project exists for
 // — is adopted as fast as it always was.
+//
+// The wait is fully jittered [DL-R49]: uniform between RetryFloor and JOB-B2's
+// bound for this attempt, so jobs that failed together do not all come back
+// together. The draw is seeded by the record's id and epoch, so every sweep
+// reads the same time for the same attempt.
 func RetryAfter(rec *job.Record) time.Time {
 	if LastFailure(rec) == nil {
 		return time.Time{}
 	}
-	wait := RetryDelay
-	for i := int64(1); i < rec.Lease.Epoch && wait < RetryMax; i++ {
-		wait *= 2
+	bound := RetryDelay
+	for i := int64(1); i < rec.Lease.Epoch && bound < RetryMax; i++ {
+		bound *= 2
 	}
-	if wait > RetryMax {
-		wait = RetryMax
+	if bound > RetryMax {
+		bound = RetryMax
 	}
-	return rec.UpdatedAt.Time.Add(wait)
+	return rec.UpdatedAt.Time.Add(jittered(rec.ID, rec.Lease.Epoch, bound))
+}
+
+// RetryFloor is the shortest retry backoff a jittered draw gives.
+const RetryFloor = 5 * time.Second
+
+// jittered draws a wait uniform in [RetryFloor, bound] from id and epoch.
+func jittered(id string, epoch int64, bound time.Duration) time.Duration {
+	if bound <= RetryFloor {
+		return bound
+	}
+	h := fnv.New64a()
+	h.Write([]byte(id))
+	var e [8]byte
+	for i := range e {
+		e[i] = byte(epoch >> (8 * i))
+	}
+	h.Write(e[:])
+	span := uint64(bound - RetryFloor)
+	return RetryFloor + time.Duration(h.Sum64()%(span+1))
 }
 
 // readable splits what a sweep answered from what it could not read.
@@ -1299,165 +1666,6 @@ func readable(recs []*job.Record, err error) (kept []*job.Record, unread, fatal 
 	return recs, err, nil
 }
 
-// DefaultWorkers is how many jobs Adopt runs at once when Runner.Workers is
-// zero.
-const DefaultWorkers = 3
-
-// adoptRescan is how often Adopt looks for new work while its workers are
-// busy, so a job submitted during a long transfer starts in a free slot.
-var adoptRescan = time.Second
-
-// Adopt runs every download nobody is working on. This is the reclamation path:
-// a service calls it on start and finds the transfers that were in flight when
-// the machine went to sleep, the app was closed, or the power went out.
-//
-// Up to Workers jobs run at once, started in the order the store lists them,
-// each through Run and its claim. While any runs, Adopt looks again for work
-// whenever a job ends and every adoptRescan, and starts what it finds in a free
-// slot. Each job is tried at most once per call. Adopt returns when nothing it
-// started is running and a look finds nothing new.
-func (r *Runner) Adopt(ctx context.Context) (int, error) {
-	orphans, unread, err := readable(r.Store.Orphans())
-	if err != nil {
-		return 0, err
-	}
-	workers := r.Workers
-	if workers <= 0 {
-		workers = DefaultWorkers
-	}
-	var (
-		mu      sync.Mutex
-		n       int
-		failed  = []error{unread}
-		wg      sync.WaitGroup
-		running int
-	)
-	slots := make(chan struct{}, workers)
-	ended := make(chan struct{}, 1)
-	tried := map[string]bool{}
-	ticker := time.NewTicker(adoptRescan)
-	defer ticker.Stop()
-	for {
-		for _, o := range orphans {
-			if ctx.Err() != nil {
-				break
-			}
-			if tried[o.ID] || !r.adoptable(o) {
-				continue
-			}
-			tried[o.ID] = true
-			select {
-			case slots <- struct{}{}:
-			case <-ctx.Done():
-				continue
-			}
-			mu.Lock()
-			running++
-			mu.Unlock()
-			wg.Add(1)
-			go func(id string) {
-				defer wg.Done()
-				adopted, err := r.adoptOne(ctx, id)
-				mu.Lock()
-				if adopted {
-					n++
-				}
-				if err != nil {
-					failed = append(failed, err)
-				}
-				running--
-				mu.Unlock()
-				<-slots
-				select {
-				case ended <- struct{}{}:
-				default:
-				}
-			}(o.ID)
-		}
-		mu.Lock()
-		idle := running == 0
-		mu.Unlock()
-		if idle || ctx.Err() != nil {
-			// Nothing is running: one more look catches work that arrived
-			// while the last job ran, and an empty look ends the call.
-			if ctx.Err() != nil || !r.anyAdoptable(tried) {
-				break
-			}
-		} else {
-			select {
-			case <-ended:
-			case <-ticker.C:
-			case <-ctx.Done():
-			}
-		}
-		//unchecked: the first listing reports the unreadable records; a record that turns unreadable during this call is reported by the next Adopt
-		next, _, err := readable(r.Store.Orphans())
-		if err != nil {
-			mu.Lock()
-			failed = append(failed, err)
-			mu.Unlock()
-			break
-		}
-		orphans = next
-	}
-	wg.Wait()
-	mu.Lock()
-	defer mu.Unlock()
-	return n, errors.Join(failed...)
-}
-
-// anyAdoptable reports whether the store now lists work Adopt has not tried.
-func (r *Runner) anyAdoptable(tried map[string]bool) bool {
-	//unchecked: an unreadable record is never adoptable; Adopt reports unreadable records from its first listing
-	orphans, _, err := readable(r.Store.Orphans())
-	if err != nil {
-		return false
-	}
-	for _, o := range orphans {
-		if !tried[o.ID] && r.adoptable(o) {
-			return true
-		}
-	}
-	return false
-}
-
-// adoptable reports whether Adopt should run o now.
-func (r *Runner) adoptable(o *job.Record) bool {
-	// Someone else's kind of job is none of our business.
-	if o.Kind != Kind {
-		return false
-	}
-	// Neither is someone else's job. A record holding a delegation handle is
-	// in another system's hands; Reconcile is the path for it, and running it
-	// here would fetch the same bytes a second time while the first transfer
-	// is still going. If the handle has gone stale, Reconcile is what clears
-	// the delegation and returns the job to pending — and only then is it
-	// ours to adopt.
-	if o.Delegated() {
-		return false
-	}
-	// Neither is a job whose destination only the submitting machine has.
-	// Claiming it in order to refuse it spends that machine's attempt, bumps
-	// the backoff, and writes this supervisor's policy into a record the
-	// submitter's own client reads back as the caller's error — so a
-	// destination that worked before this supervisor existed stops working
-	// on the machine that can still deliver it. Run still refuses out loud
-	// when somebody asks for this job by name.
-	if spec, err := SpecOf(o); err == nil && r.refuseUnportableSink(spec.Sink) != nil {
-		return false
-	}
-	// Work already recorded as waiting stays unclaimed while the path is
-	// metered; the cost notice that ends the wait brings the next sweep
-	// [DL-N4]. Work not yet recorded as waiting is run, so it says so.
-	waiting := Waiting(o) != ""
-	if waiting && r.networkHolds(o) {
-		return false
-	}
-	// A wait is no failed attempt, so the backoff of an earlier failure
-	// does not delay resuming it.
-	return waiting || !time.Now().Before(RetryAfter(o))
-}
-
 // adoptOne runs one adopted job and reports whether it counts as adopted.
 func (r *Runner) adoptOne(ctx context.Context, id string) (bool, error) {
 	err := r.Run(ctx, id)
@@ -1465,6 +1673,10 @@ func (r *Runner) adoptOne(ctx context.Context, id string) (bool, error) {
 	case errors.Is(err, ErrWaiting):
 		return false, nil
 	case err == nil:
+		r.Classes.forget(id)
+		r.Raises.settle(id)
+		r.raisedRecords.Delete(id)
+		r.apps.Delete(id)
 		if r.DeliverEach {
 			if rec, err := r.Store.Load(id); err == nil {
 				r.deliverPresent(rec)
@@ -1530,14 +1742,23 @@ func copyReporting(ctx context.Context, dst io.Writer, src io.Reader, total int6
 }
 
 func truncate(path string, size int64) error {
-	if _, err := os.Stat(path); os.IsNotExist(err) {
+	st, err := os.Stat(path)
+	if os.IsNotExist(err) {
 		if size == 0 {
 			return nil
 		}
 		return fmt.Errorf("download: cannot resume from %d, %s does not exist", size, path)
 	}
+	// A file already that long is left untouched, so its modification time
+	// still identifies it.
+	if err == nil && st.Size() == size {
+		return nil
+	}
 	return os.Truncate(path, size)
 }
+
+// readPrefixHash is hashPrefix; a test counts its calls.
+var readPrefixHash = hashPrefix
 
 // hashPrefix rebuilds the rolling hash over bytes an earlier owner proved.
 //
@@ -1574,22 +1795,34 @@ func hashPrefix(ctx context.Context, path string, n int64, h hash.Hash, beat fun
 var renameFile = os.Rename
 
 // deliver moves the proven bytes into place. Rename is atomic within a volume;
-// across volumes it is not available at all, so fall back to a copy — Lemonade's
-// downloader reached the same conclusion and does the same thing.
+// across volumes it is not available at all, so fall back to a reflink where the
+// filesystem shares blocks, and to a copy elsewhere. Lemonade's downloader
+// copies too.
 //
 // The copy goes to a new file in the destination's folder and is renamed over
 // the destination. Opening the destination itself would write through a
 // symbolic link, junction or hard link found there, into a file outside it.
 func deliver(partial, final string) error {
-	return deliverWithSpaceCheck(partial, final, 0, nil)
+	return deliverWithSpaceCheck(partial, final, 0, nil, nil)
 }
 
-func deliverWithSpaceCheck(partial, final string, total int64, check func(string, int64) error) error {
-	if err := os.MkdirAll(filepath.Dir(final), 0o755); err != nil {
+func deliverWithSpaceCheck(partial, final string, total int64, check func(string, int64) error, checkSink func() (bool, error)) error {
+	if err := prepareDeliveryFolder(final, checkSink); err != nil {
 		return err
 	}
 	if err := renameFile(partial, final); err == nil {
 		return nil
+	}
+	// Two mounts of one btrfs, or a rename Windows refused on one ReFS
+	// volume, still share blocks: a reflink takes no new space.
+	if staged, err := cloneBeside(partial, final); err == nil {
+		if attempted, err := renameDelivery(staged, final, checkSink); err != nil {
+			if attempted {
+				os.Remove(staged)
+			}
+			return err
+		}
+		return os.Remove(partial)
 	}
 	if check != nil {
 		if err := check(filepath.Dir(final), total); err != nil {
@@ -1626,12 +1859,34 @@ func deliverWithSpaceCheck(partial, final string, total int64, check func(string
 		os.Remove(staged)
 		return err
 	}
-	if err := os.Rename(staged, final); err != nil {
-		os.Remove(staged)
+	if attempted, err := renameDelivery(staged, final, checkSink); err != nil {
+		if attempted {
+			os.Remove(staged)
+		}
 		return err
 	}
 	in.Close()
 	return os.Remove(partial)
+}
+
+func prepareDeliveryFolder(final string, checkSink func() (bool, error)) error {
+	if checkSink != nil {
+		if checked, err := checkSink(); err != nil || checked {
+			return err
+		}
+	}
+	return os.MkdirAll(filepath.Dir(final), 0o755)
+}
+
+func renameDelivery(staged, final string, checkSink func() (bool, error)) (bool, error) {
+	if checkSink != nil {
+		if _, err := checkSink(); err != nil {
+			// Folder custody is uncertain. Keep the staged name as well as
+			// the partial, and do not operate on either pathname again.
+			return false, err
+		}
+	}
+	return true, os.Rename(staged, final)
 }
 
 // TakeDelivery is the requester saying "I have it".
@@ -1721,22 +1976,28 @@ func (r *Runner) TakeDeliveryAll(ctx context.Context) (int, error) {
 	return n, unread
 }
 
-// deliverPresent takes delivery of one TRANSFERRED download whose bytes are
-// demonstrably present, and reports whether it did. See TakeDeliveryAll.
-func (r *Runner) deliverPresent(rec *job.Record) bool {
+// deliveryPath is the local destination a TRANSFERRED job may take delivery
+// from. A malformed record or a refused sink has no pending delivery here.
+func (r *Runner) deliveryPath(rec *job.Record) (string, bool) {
 	if rec.Kind != Kind || rec.State != job.StateTransferred {
-		return false
+		return "", false
 	}
 	spec, err := SpecOf(rec)
 	if err != nil {
-		return false
+		return "", false
 	}
 	_, final, err := LocalSink(r.Store, rec.ID, spec.Sink)
 	if err != nil {
-		// A record whose sink points out of the store is left where it is,
-		// exactly like one whose spec will not decode. This sweep takes
-		// delivery; it is not the place to adjudicate a bad record, and the
-		// runner that tries to act on it will refuse out loud.
+		return "", false
+	}
+	return final, r.refuseUnportableSink(spec.Sink) == nil
+}
+
+// deliverPresent takes delivery of one TRANSFERRED download whose bytes are
+// demonstrably present, and reports whether it did. See TakeDeliveryAll.
+func (r *Runner) deliverPresent(rec *job.Record) bool {
+	final, _ := r.deliveryPath(rec)
+	if final == "" {
 		return false
 	}
 	st, err := os.Stat(final)
@@ -1795,3 +2056,8 @@ func SharedStoreRoot(root string) bool {
 }
 
 func pathSeparator(c byte) bool { return c == '/' || c == '\\' }
+
+// ordersSources reports whether OA orders job id's sources [DL-R56].
+func (r *Runner) ordersSources(id string) bool {
+	return r.OrdersSources != nil && r.OrdersSources(id)
+}

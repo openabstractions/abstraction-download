@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	identity "github.com/openabstractions/abstraction-identity"
 	job "github.com/openabstractions/abstraction-job/go"
 )
 
@@ -80,13 +81,18 @@ func TestProvenBytesAreNotFetchedAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 	spec, _ := SpecOf(rec)
-	if len(spec.Sources) != 2 || spec.Sources[0].Scheme != "file" || spec.Sources[0].Attrs["job"] != first {
-		t.Fatalf("the store's own copy is not the first source: %+v", spec.Sources)
+	if len(spec.Sources) != 1 || spec.Sources[0].Scheme != "https" {
+		t.Fatalf("a discovered store copy appeared as a request source: %+v", spec.Sources)
+	}
+	r := NewRunner(store, "testing-store-reuse")
+	r.OwnerOf = func(string) identity.Subject { return identity.Subject{Program: "test-client"} }
+	if err := r.Run(t.Context(), elsewhere.ID()); err != nil {
+		t.Fatalf("the runner did not reuse the store's copy: %v", err)
 	}
 
 	_, abs, _ := LocalSink(store, first, Sink{Final: "out/x.bin"})
 	os.WriteFile(abs, body[:3], 0o644)
-	if got := proven(store, digest, ""); len(got) != 0 {
+	if got := proven(store, digest, elsewhere.ID()); len(got) != 0 {
 		t.Fatalf("a file that is not the size it proved was offered: %+v", got)
 	}
 }

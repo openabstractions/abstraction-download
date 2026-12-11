@@ -10,12 +10,10 @@
 // and carries no byte through us, so it can be a program launched over a pipe
 // rather than a package linked in — see download.Tier.
 //
-// Importing individual bindings instead is fine and sometimes better — a program
-// that must never touch a network share can link nas out entirely, and then no
-// configuration file can turn it on.
+// Importing individual bindings instead is fine and sometimes better: a program
+// links only the tiers it needs.
 package all
 
 import (
 	_ "github.com/openabstractions/abstraction-download/go/bits"
-	_ "github.com/openabstractions/abstraction-download/go/nas"
 )

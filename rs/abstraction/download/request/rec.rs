@@ -122,6 +122,14 @@ pub const NETWORK_COST_GUARANTEES: [&str; 1] = ["abstraction.download/network-co
 
 pub const WAITING_EXTENSIONS: [&str; 1] = ["abstraction.download/waiting@1"];
 
+pub const SCHEDULE_EXTENSIONS: [&str; 1] = ["abstraction.download/schedule@1"];
+
+pub const SCHEDULE_CLASSES: [&str; 3] = ["interactive", "normal", "background"];
+
+pub const SUBMIT_EXTENSIONS: [&str; 1] = ["abstraction.download/schedule@1"];
+
+pub const PROVENANCE_EXTENSIONS: [&str; 1] = ["abstraction.download/provenance@1"];
+
 /// When the executing service may move the bytes. network unmetered opens
 /// sources only while the platform reports the path unmetered and requires
 /// abstraction.download/network-cost@1; the attempt waits, holding no lease,

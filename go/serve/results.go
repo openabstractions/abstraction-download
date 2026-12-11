@@ -21,9 +21,16 @@ import (
 // else in the error, a source's own message included, is not the word.
 var credentialWord = regexp.MustCompile(`(?:^|: )download: (credential:[a-z_]{1,32}:[A-Za-z0-9_.-]{1,64})$`)
 
-// OperationWaiting reports the word a waiting attempt records [DL-N5, JOB-A15].
-func (HTTPExecution) OperationWaiting(record *job.Record) string {
-	return download.Waiting(record)
+// OperationWaiting reports the word a waiting attempt records [DL-N5,
+// JOB-A15], else the word the runner's live status names for the job: its
+// scheduler's reason or a host's hold [DL-R60].
+func (e HTTPExecution) OperationWaiting(record *job.Record) string {
+	if word := download.Waiting(record); word != "" {
+		return word
+	}
+	// An app reads pool:ahead without the count, which moves with every
+	// other app's downloads; the person's operator reads it in full (DL-R60).
+	return download.CoarseWaiting(e.Live.Waiting(record.ID))
 }
 
 // OperationFailure reports the recorded class, checked against the record

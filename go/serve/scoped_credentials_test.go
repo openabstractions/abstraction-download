@@ -122,8 +122,8 @@ func TestExplicitScopedCredentialPreparationAndAdvertisement(t *testing.T) {
 			if err != nil || got != route || source.Attrs[download.CredentialScopeAttr] != binding.Scope {
 				t.Fatalf("source route %+v: %q %v", source, got, err)
 			}
-			if route == CredentialGuarantee && len(source.Attrs) != 2 {
-				t.Fatalf("original preparation changed: %+v", source.Attrs)
+			if rawRoute, explicit := source.Attrs[download.CredentialRouteAttr]; explicit != (route == ScopedCredentialGuarantee) || explicit && rawRoute != route {
+				t.Fatalf("wrong durable encoding for %q: %+v", route, source.Attrs)
 			}
 		}
 		// Recovery prepares the exact original work while its applier is absent.
@@ -136,7 +136,7 @@ func TestExplicitScopedCredentialPreparationAndAdvertisement(t *testing.T) {
 	if _, _, err := e.PrepareScoped(binding.Scope, "operation", download.Kind, raw, both); err == nil {
 		t.Fatal("mixed requested routes prepared")
 	}
-	if outcome, _ := e.CheckSubjectAdmission(binding, download.Kind, raw, both); outcome != api.AcceptanceOutcomeInvalid {
+	if outcome, _ := e.CheckSubjectAdmission(context.Background(), binding, download.Kind, raw, both); outcome != api.AcceptanceOutcomeInvalid {
 		t.Fatalf("mixed routes admission %v", outcome)
 	}
 	if !slices.Contains(e.ExecutionGuarantees(), ScopedCredentialGuarantee) {
@@ -254,6 +254,93 @@ func TestScopedExecutionNeverFallsBackToOriginalSubjectOrScope(t *testing.T) {
 	}
 }
 
+type predecessorOriginalCredentialExecution struct {
+	HTTPExecution
+	locator string
+}
+
+func (e predecessorOriginalCredentialExecution) PrepareScoped(scope, operationID, _ string, _ []byte, _ []string) ([]byte, []string, error) {
+	// This is the predecessor's compact WorkSpec for the fixture submission.
+	// Keep it independent of the current preparation code.
+	const work = `{"artifact":{},"sources":[{"scheme":"https","locator":%q,"attrs":{"credential":"hf","credential_scope":%q}}],"sink":{"partial":%q,"final":%q}}`
+	return fmt.Appendf(nil, work, e.locator, scope, "work/"+operationID, "results/"+operationID), nil, nil
+}
+
+type originalRecoveryApplier struct {
+	*scopedTestApplier
+	original *switchApplier
+}
+
+func (a originalRecoveryApplier) ApplySubjectCredential(ctx context.Context, subject acceptanceprovider.AuthenticatedSubject, name, host string) (map[string]string, error) {
+	return a.original.ApplySubjectCredential(ctx, subject, name, host)
+}
+
+func TestOriginalCredentialRecoveryKeepsItsRecordedProfile(t *testing.T) {
+	fastService(t)
+	binding := scopedBinding(t)
+	origin := newTrustedTLSServer(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("refused credential reached origin")
+	}))
+	locator := origin.URL + "/file"
+	root := t.TempDir()
+	predecessor := predecessorOriginalCredentialExecution{HTTPExecution: HTTPExecution{Credentials: newScopedApplier(binding)}, locator: locator}
+	p, err := acceptanceprovider.OpenWithExecutor(root, "original-recovery", predecessor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	window, err := p.BindBinding(binding).GetHistoryWindow()
+	if err != nil {
+		t.Fatal(err)
+	}
+	submission := credentialSubmission(window, "recover-original", locator)
+	accepted, err := p.BindBinding(binding).Submit(submission)
+	if err != nil || accepted.Outcome != api.AcceptanceOutcomeAccepted {
+		t.Fatalf("accept %+v %v", accepted, err)
+	}
+	applier := originalRecoveryApplier{scopedTestApplier: newScopedApplier(binding), original: &switchApplier{apply: "not_permitted"}}
+	p, err = acceptanceprovider.OpenWithExecutor(root, "original-recovery", HTTPExecution{Credentials: applier})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reconciled, err := p.BindBinding(binding).Reconcile(submission.Identity)
+	if err != nil || reconciled.Outcome != api.AcceptanceOutcomeAccepted || !slices.Contains(reconciled.Receipt.AcceptedGuarantees, CredentialGuarantee) {
+		t.Fatalf("recovery changed promise: %+v %v", reconciled, err)
+	}
+	store, err := job.NewFileStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, err := store.Load(accepted.Receipt.OperationID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec, err := download.SpecOf(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if route, err := download.CredentialRoute(spec.Sources[0]); err != nil || route != CredentialGuarantee {
+		t.Fatalf("recovery changed the recorded original profile: %+v %v", spec, err)
+	}
+	if _, explicit := spec.Sources[0].Attrs[download.CredentialRouteAttr]; explicit {
+		t.Fatalf("recovery rewrote the predecessor encoding: %+v", spec)
+	}
+	execute(t, p)
+	waitFor(t, "original route refusal", testWait(t), func() bool {
+		return observeScoped(t, p, binding.Scope, submission.Identity).Failure != nil
+	})
+	failure := observeScoped(t, p, binding.Scope, submission.Identity).Failure
+	if failure.Cause != api.FailureCauseCredential || failure.Message != "download attempt failed: credential:not_permitted:hf" {
+		t.Fatalf("original route refusal %+v", failure)
+	}
+	applier.original.mu.Lock()
+	defer applier.original.mu.Unlock()
+	applier.mu.Lock()
+	defer applier.mu.Unlock()
+	if len(applier.original.subjectApplied) == 0 || len(applier.scopedApplied) != 0 || len(applier.appliedScopes) != 0 {
+		t.Fatalf("wrong recovery authorization route: original=%v scoped=%v opaque=%v", applier.original.subjectApplied, applier.scopedApplied, applier.appliedScopes)
+	}
+}
+
 func TestScopedCredentialRecoveryRetainsRouteWithOriginalApplierOnly(t *testing.T) {
 	fastService(t)
 	for _, legacy := range []bool{false, true} {
@@ -309,7 +396,7 @@ func TestScopedCredentialRecoveryRetainsRouteWithOriginalApplierOnly(t *testing.
 				t.Fatalf("recovery changed route: %+v %v", spec, err)
 			}
 			execute(t, p)
-			waitFor(t, "scoped dependency unavailable", 10*time.Second, func() bool { return observeScoped(t, p, binding.Scope, submission.Identity).Failure != nil })
+			waitFor(t, "scoped dependency unavailable", testWait(t), func() bool { return observeScoped(t, p, binding.Scope, submission.Identity).Failure != nil })
 			failure := observeScoped(t, p, binding.Scope, submission.Identity).Failure
 			if failure.Cause != api.FailureCauseCredential || failure.Classification != api.FailureClassRetryable || !strings.Contains(failure.Message, "credential:unavailable:hf") {
 				t.Fatalf("missing scoped dependency: %+v", failure)
@@ -363,7 +450,7 @@ func TestOperationBoundCredentialsForParallelProbesRangesAndRedirects(t *testing
 				t.Fatalf("submit %+v %v", result, err)
 			}
 			execute(t, p)
-			waitFor(t, "operation-bound parallel requests complete", 15*time.Second, func() bool { return observeScoped(t, p, binding.Scope, id).State == api.WorkStateComplete })
+			waitFor(t, "operation-bound parallel requests complete", testWait(t), func() bool { return observeScoped(t, p, binding.Scope, id).State == api.WorkStateComplete })
 			mu.Lock()
 			defer mu.Unlock()
 			applier.mu.Lock()
@@ -401,7 +488,7 @@ func TestDelegationRefusesScopedCredentialRoute(t *testing.T) {
 	if _, _, err := e.PrepareScoped(binding.Scope, "operation", download.Kind, raw, []string{ScopedCredentialGuarantee}); err == nil {
 		t.Fatal("delegation prepared scoped route")
 	}
-	if outcome, _ := e.CheckSubjectAdmission(binding, download.Kind, raw, []string{ScopedCredentialGuarantee}); outcome != api.AcceptanceOutcomeInvalid {
+	if outcome, _ := e.CheckSubjectAdmission(context.Background(), binding, download.Kind, raw, []string{ScopedCredentialGuarantee}); outcome != api.AcceptanceOutcomeInvalid {
 		t.Fatal("delegation admitted scoped route")
 	}
 	spec := download.Spec{Sources: []download.Source{{Scheme: "https", Locator: "https://example.invalid/file", Attrs: map[string]string{download.CredentialAttr: "hf", download.CredentialScopeAttr: binding.Scope, download.CredentialRouteAttr: ScopedCredentialGuarantee}}}}

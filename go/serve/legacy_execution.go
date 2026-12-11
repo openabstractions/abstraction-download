@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	download "github.com/openabstractions/abstraction-download/go"
+	"github.com/openabstractions/abstraction-download/go/internal/sinkcheck"
 	job "github.com/openabstractions/abstraction-job/go"
 	api "github.com/openabstractions/abstraction-job/go/abstraction/job/acceptance"
 	"github.com/openabstractions/abstraction-job/go/acceptanceprovider"
@@ -30,17 +31,54 @@ type LegacySinkExecution struct {
 }
 
 var _ acceptanceprovider.LegacyPreparer = LegacySinkExecution{}
+var _ acceptanceprovider.MigrationServingExecutor = LegacySinkExecution{}
 
 func (LegacySinkExecution) Profile() string { return LegacySinkProfile }
 
-// The legacy profile uses HTTP execution for new work while retaining its
-// distinct preparation origin and result reader for migrated sinks.
-func (e LegacySinkExecution) ServeWithSubjectLookup(ctx context.Context, store job.Store, lookup acceptanceprovider.SubjectLookup) error {
-	return e.HTTPExecution.ServeWithSubjectLookup(ctx, store, lookup)
+func (e LegacySinkExecution) Serve(ctx context.Context, store job.Store) error {
+	return e.ServeWithSubjectLookup(ctx, store, nil)
 }
 
-func (e LegacySinkExecution) CheckSubjectAdmission(binding acceptanceprovider.Binding, kind string, raw []byte, required []string) (api.AcceptanceOutcome, string) {
-	return e.HTTPExecution.CheckSubjectAdmission(binding, kind, raw, required)
+// ServeWithSubjectLookup supports hosts without the migration lookup. Only
+// work with the ordinary managed sink can run in that case.
+func (e LegacySinkExecution) ServeWithSubjectLookup(ctx context.Context, store job.Store, lookup acceptanceprovider.SubjectLookup) error {
+	return e.ServeWithMigrationLookup(ctx, store, lookup, nil)
+}
+
+const legacySinkUnchecked = "This download couldn't be saved because OpenAbstractions couldn't check its folder."
+
+func (e LegacySinkExecution) ServeWithMigrationLookup(ctx context.Context, store job.Store, subject acceptanceprovider.SubjectLookup, migration acceptanceprovider.MigrationLookup) error {
+	ctx = sinkcheck.WithLegacySinkCheck(ctx, func(ctx context.Context, id, partial, final string) (bool, error) {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		if migration == nil {
+			if partial != "work/"+id || final != "results/"+id {
+				return false, errors.New(legacySinkUnchecked)
+			}
+			return false, nil
+		}
+		migrated, err := migration(id)
+		if stopped := ctx.Err(); stopped != nil {
+			return false, stopped
+		}
+		if err != nil {
+			return false, errors.New(legacySinkUnchecked)
+		}
+		if !migrated {
+			return false, nil
+		}
+		err = prepareLegacySinkFolders(ctx, store, partial, final, e.OnError)
+		if stopped := ctx.Err(); stopped != nil {
+			return false, stopped
+		}
+		return true, err
+	})
+	return e.HTTPExecution.ServeWithSubjectLookup(ctx, store, subject)
+}
+
+func (e LegacySinkExecution) CheckSubjectAdmission(ctx context.Context, binding acceptanceprovider.Binding, kind string, raw []byte, required []string) (api.AcceptanceOutcome, string) {
+	return e.HTTPExecution.CheckSubjectAdmission(ctx, binding, kind, raw, required)
 }
 
 // PrepareLegacy accepts the exact legacy download.Spec bytes a record carries.

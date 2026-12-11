@@ -134,6 +134,18 @@ NETWORK_COST_GUARANTEES = ["abstraction.download/network-cost@1"]
 WAITING_EXTENSIONS = ["abstraction.download/waiting@1"]
 
 
+SCHEDULE_EXTENSIONS = ["abstraction.download/schedule@1"]
+
+
+SCHEDULE_CLASSES = ["interactive", "normal", "background"]
+
+
+SUBMIT_EXTENSIONS = ["abstraction.download/schedule@1"]
+
+
+PROVENANCE_EXTENSIONS = ["abstraction.download/provenance@1"]
+
+
 @dataclasses.dataclass(kw_only=True)
 class Constraints:
     """When the executing service may move the bytes. network unmetered opens

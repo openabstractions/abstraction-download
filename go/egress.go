@@ -241,6 +241,26 @@ func (l LocalHosts) Add(host, note string) error { return Refusals(l).Refuse(hos
 // Remove takes host off the list.
 func (l LocalHosts) Remove(host string) error { return Refusals(l).Allow(host) }
 
+// EgressRefusalReason is DL-G8's plain reason for an egress rule's refusal, in
+// closed text: the reason a recorded message gives for the rules whose
+// reasons are fixed, and a fixed sentence for the credential rule and the
+// person's refused hosts, whose recorded text names a credential or carries
+// the person's own note.
+func EgressRefusalReason(rule, message string) string {
+	switch rule {
+	case "credential":
+		return "Refused: a credential travels only over https"
+	case "refused_host":
+		return "Refused: you refused downloads from this host"
+	}
+	for _, reason := range []string{reasonScheme, reasonPlainHTTP, reasonDowngrade, reasonLoopback, reasonLinkLocal, reasonUnspecified, reasonMulticast, reasonBroadcast, reasonLocal} {
+		if strings.Contains(message, reason) {
+			return reason
+		}
+	}
+	return "Refused by a download rule"
+}
+
 // EgressReason is the plain reason an egress refusal gives, from "Refused:"
 // on, or err's own text when it gives none [DL-G8].
 func EgressReason(err error) string {

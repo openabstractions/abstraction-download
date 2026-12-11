@@ -22,10 +22,12 @@ type refusingUpdate struct {
 	job.Store
 	why      error
 	refusals atomic.Int32
+	// passes is how many writes go through before the refusals begin.
+	passes atomic.Int32
 }
 
 func (s *refusingUpdate) Update(id string, epoch int64, mutate func(*job.Record) error) (*job.Record, error) {
-	if s.refusals.Add(-1) >= 0 {
+	if s.passes.Add(-1) < 0 && s.refusals.Add(-1) >= 0 {
 		return nil, s.why
 	}
 	return s.Store.Update(id, epoch, mutate)
@@ -117,7 +119,11 @@ func TestADigestMismatchReportsACheckpointItCouldNotClear(t *testing.T) {
 	id := submit(t, store, root, digest, int64(len(body)), Source{Scheme: "http", Locator: srv.URL + "/p.bin"})
 
 	refused := errors.New("the store would not clear the checkpoint")
-	r.Store = refusesUpdates(store, refused, 1)
+	// The first write marks the source before it is opened [DL-R54]; the
+	// second is the one that clears the checkpoint.
+	refusing := refusesUpdates(store, refused, 1)
+	refusing.passes.Store(1)
+	r.Store = refusing
 
 	err := r.Run(context.Background(), id)
 	if !errors.Is(err, ErrDigestMismatch) {

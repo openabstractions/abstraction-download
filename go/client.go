@@ -165,6 +165,8 @@ type client struct {
 	// an owner name; this set does.
 	mu      sync.Mutex
 	running map[string]bool
+	// stopped holds, per job, why this client's worker gave up, for Deliver.
+	stopped map[string]*workerStop
 
 	// idle records submissions and starts no worker, for tests that measure
 	// submission alone and run every job explicitly.
@@ -184,9 +186,27 @@ func (s *client) TakeDelivery(id string) error { return s.runner.TakeDelivery(id
 func (s *client) Deliver(ctx context.Context, id string) (*job.Record, error) {
 	sub := job.WatchQuiet(s.runner.Store, Kind, 2*s.runner.LeaseTTL)
 	defer sub.Close()
+	// A worker of this client that gives up ends the wait with its reason.
+	s.mu.Lock()
+	stop := s.stopped[id]
+	s.mu.Unlock()
+	wait, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if stop != nil {
+		go func() {
+			select {
+			case <-stop.done:
+				if stop.err != nil {
+					cancel()
+				}
+			case <-wait.Done():
+			}
+		}()
+	}
 	for {
-		n, err := sub.Next(ctx)
-		if err != nil {
+		n, err := sub.Next(wait)
+		gaveUp := err != nil && ctx.Err() == nil && stop != nil && stop.err != nil
+		if err != nil && !gaveUp {
 			rec, _ := s.runner.Store.Load(id)
 			return rec, err
 		}
@@ -212,6 +232,8 @@ func (s *client) Deliver(ctx context.Context, id string) (*job.Record, error) {
 			// partial is still there and a successor will resume it — but it is
 			// the end of THIS request.
 			return rec, LastFailure(rec)
+		case gaveUp:
+			return rec, stop.err
 		}
 		if n.Quiet && s.unattended(rec) {
 			// Nobody holds a lease, nobody is delegated to, and the record has
@@ -463,7 +485,19 @@ func (s *client) startHere(id string) {
 		s.running = map[string]bool{}
 	}
 	s.running[id] = true
-	go s.runHere(id)
+	if s.stopped == nil {
+		s.stopped = map[string]*workerStop{}
+	}
+	stop := &workerStop{done: make(chan struct{})}
+	s.stopped[id] = stop
+	go s.runHere(id, stop)
+}
+
+// workerStop is how a worker ended: done closes when it returns, and err is
+// set before then when it gave up without the record saying why.
+type workerStop struct {
+	done chan struct{}
+	err  error
 }
 
 // unknownCapability refuses a word nothing here has ever heard of, at
@@ -549,6 +583,13 @@ func (s *client) unservable(spec Spec, requires []string) error {
 	if len(requires) == 0 || s.runner.Fetchers == nil {
 		return nil
 	}
+	// A local copy can satisfy the requested capabilities at execution time.
+	// Inspect it here without storing its path as a caller-provided source.
+	for _, src := range proven(s.runner.Store, spec.Artifact.Digest, "") {
+		if _, ok := s.runner.Fetchers.For(src, requires); ok {
+			return nil
+		}
+	}
 	_, runsHere := s.performer(spec)
 	couldDelegate := ""
 	for _, src := range spec.Sources {
@@ -622,33 +663,54 @@ func (s *client) clearLastError(id string) {
 // that nobody had started. It looked exactly like a hang, and it is the first
 // thing a person does after killing a download.
 //
-// So: retry until the lease lapses. It will, within LeaseTTL, because the owner
-// is gone. Anything else — the job finishing, someone else adopting it, a real
-// error — stops the loop, and the record is where the outcome lives either way.
-func (s *client) runHere(id string) {
+// So: wait for the lease to lapse, on the store's change events and one timer
+// at the lease's expiry, and claim then. A live owner's renewals move the
+// expiry; its outcome ends the wait. The person's deadline is the one their
+// Deliver carries. A record this worker cannot read ends the wait, and
+// Deliver returns that error.
+func (s *client) runHere(id string, stop *workerStop) {
+	err := s.workHere(id)
+	s.mu.Lock()
+	delete(s.running, id)
+	stop.err = err
+	close(stop.done)
+	s.mu.Unlock()
+}
+
+func (s *client) workHere(id string) error {
+	changes := job.WatchChanges(s.runner.Store)
+	defer changes.Close()
+	var expiry *time.Timer
 	defer func() {
-		s.mu.Lock()
-		delete(s.running, id)
-		s.mu.Unlock()
-	}()
-	ctx := context.Background()
-	deadline := time.Now().Add(2*s.runner.LeaseTTL + 5*time.Second)
-	for {
-		err := s.runner.Run(ctx, id)
-		if err == nil || !errors.Is(err, job.ErrLeaseHeld) {
-			return
+		if expiry != nil {
+			expiry.Stop()
 		}
-		if time.Now().After(deadline) {
-			// Somebody else genuinely holds it and is renewing. That is not a
-			// failure: they are doing the work, and this process was only ever
-			// offering to.
-			return
+	}()
+	for {
+		// A run's own outcome is written in the record.
+		if err := s.runner.Run(context.Background(), id); !errors.Is(err, job.ErrLeaseHeld) {
+			return nil
 		}
 		rec, err := s.runner.Store.Load(id)
-		if err != nil || rec.State.Terminal() || rec.State == job.StateTransferred {
-			return
+		if err != nil {
+			return fmt.Errorf("download: %s could not be read while its lease is held: %w", id, err)
 		}
-		time.Sleep(time.Second)
+		if rec.State.Terminal() || rec.State == job.StateTransferred {
+			return nil
+		}
+		var lapse <-chan time.Time
+		if expiry != nil {
+			expiry.Stop()
+			expiry = nil
+		}
+		if until := time.Until(rec.Lease.ExpiresAt.Time); rec.Lease.Held(time.Now()) {
+			expiry = time.NewTimer(until)
+			lapse = expiry.C
+		}
+		select {
+		case <-changes.Changes():
+		case <-lapse:
+		}
 	}
 }
 

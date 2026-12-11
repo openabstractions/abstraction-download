@@ -103,7 +103,15 @@ export declare function newRequest(): Request;
 
 export declare function newSource(): Source;
 
+export declare const provenanceExtensions: readonly ["abstraction.download/provenance@1"];
+
+export declare const scheduleClasses: readonly ["interactive", "normal", "background"];
+
+export declare const scheduleExtensions: readonly ["abstraction.download/schedule@1"];
+
 export declare const scopedCredentialGuarantees: readonly ["abstraction.download/credentials@2"];
+
+export declare const submitExtensions: readonly ["abstraction.download/schedule@1"];
 
 export declare const toJson: <K extends keyof JsonRecords>(kind: K, value: JsonRecords[K]) => Uint8Array;
 

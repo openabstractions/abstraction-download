@@ -1,0 +1,4 @@
+@PACKAGE_INIT@
+include(CMakeFindDependencyMacro)
+find_dependency(abstraction_job_acceptance CONFIG)
+include("${CMAKE_CURRENT_LIST_DIR}/abstraction_download_operatorsTargets.cmake")

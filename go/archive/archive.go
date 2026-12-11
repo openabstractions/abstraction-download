@@ -1,7 +1,7 @@
 // Package archive is the download archive: a folder the person names, often
 // on a NAS share, that the download service checks before the internet and
 // keeps a copy of every download in (owner request 2026-11-09; rulings in
-// backlog/network-storage-tier-nas-for-models-and-files.md; DL-R44).
+// done/network-storage-tier-nas-for-models-and-files.md; DL-R44).
 //
 // OA writes a file there under its content name, <folder>\sha256\<lowercase
 // hex>; the person's own files keep their names and are found through a
@@ -19,10 +19,11 @@
 //
 // After a network download is verified, Keep queues it, and a background
 // writer copies it into the archive, resuming its <hex>.partial there after
-// an interruption, and renames it into place. It replaces an entry only when
-// the entry has the wrong size or this process rejected its bytes. With Keep
+// an interruption, and renames it into place. A differently sized or refused
+// managed entry is hashed before it moves to quarantine. With Keep
 // a copy of new downloads here off, or with the listing holding the SHA-256
-// under another name, nothing is written.
+// under another name, ordinary downloads are not kept. A separately chosen
+// copy keeps its own queue entry and does not change ordinary write-back.
 //
 // The setting, the listing and the write-back queue live in one state folder
 // (UseState, StateFor). The Panel sets the folder and walks it; the download
@@ -30,6 +31,7 @@
 package archive
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -39,13 +41,16 @@ import (
 	"io"
 	"log"
 	"os"
+	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	cas "github.com/openabstractions/abstraction-cas/go"
+	"github.com/openabstractions/abstraction-download/go/internal/provenance"
 	contentdigest "github.com/openabstractions/abstraction-storage/go/digest"
 )
 
@@ -74,6 +79,10 @@ func UseState(dir string) {
 	}
 	if old := state.Swap(&dir); old == nil || *old != dir {
 		forgetIndex()
+		chosenResults.Clear()
+		chosenReader.Lock()
+		chosenReader.completed = nil
+		chosenReader.Unlock()
 	}
 }
 
@@ -124,7 +133,125 @@ func validFolder(folder string) error {
 	if !filepath.IsAbs(folder) {
 		return errors.New("the download archive needs a full folder path, such as D:\\Archive or \\\\nas\\share\\archive")
 	}
+	if runtime.GOOS == "windows" {
+		// Win32 drops a trailing dot or space from a name, so C:\... opens
+		// C:\, and a colon past the volume names a stream or a device.
+		rest := strings.ReplaceAll(folder[len(filepath.VolumeName(folder)):], "/", `\`)
+		if strings.ContainsRune(rest, ':') {
+			return errors.New("the download archive folder is not a valid path")
+		}
+		for _, part := range strings.Split(rest, `\`) {
+			if part != "" && part != "." && part != ".." && strings.TrimRight(part, ". ") != part {
+				return errors.New("a folder name in the download archive path cannot end in a dot or a space")
+			}
+		}
+	}
+	if devicePath(folder) {
+		return errors.New("the download archive needs a folder on a disk or a share; a device path names no folder")
+	}
+	if driveRoot(folder) {
+		return errors.New("the download archive needs a folder inside the drive, such as D:\\Archive")
+	}
 	return nil
+}
+
+// devicePath reports a path into a device namespace: the Win32 device and
+// NT object prefixes (\\.\, \\?\, \??\) and a reserved DOS device name as
+// any component on Windows, and /dev, /proc and /sys elsewhere.
+func devicePath(folder string) bool {
+	if runtime.GOOS != "windows" {
+		clean := path.Clean(filepath.ToSlash(folder))
+		for _, dir := range []string{"/dev", "/proc", "/sys"} {
+			if clean == dir || strings.HasPrefix(clean, dir+"/") {
+				return true
+			}
+		}
+		return false
+	}
+	slashed := strings.ReplaceAll(folder, "/", `\`)
+	for _, prefix := range []string{`\\.\`, `\\?\`, `\??\`} {
+		if strings.HasPrefix(slashed, prefix) {
+			return true
+		}
+	}
+	// A share's pipe, mailslot and IPC namespaces are devices too.
+	if rest, ok := strings.CutPrefix(slashed, `\\`); ok {
+		if parts := strings.SplitN(rest, `\`, 3); len(parts) >= 2 {
+			switch strings.ToUpper(parts[1]) {
+			case "PIPE", "MAILSLOT", "IPC$":
+				return true
+			}
+		}
+	}
+	for _, part := range strings.Split(slashed, `\`) {
+		name := strings.ToUpper(part)
+		if i := strings.IndexByte(name, '.'); i >= 0 {
+			name = name[:i]
+		}
+		if reservedDeviceName(strings.TrimRight(name, " ")) {
+			return true
+		}
+	}
+	return false
+}
+
+// reservedDeviceName reports a DOS device name Windows resolves in any
+// folder: CON, PRN, AUX, NUL, COM0..9, LPT0..9 (with the superscript digits)
+// and the console and clock devices.
+func reservedDeviceName(name string) bool {
+	switch name {
+	case "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$":
+		return true
+	}
+	port, ok := strings.CutPrefix(name, "COM")
+	if !ok {
+		port, ok = strings.CutPrefix(name, "LPT")
+	}
+	if !ok {
+		return false
+	}
+	switch port {
+	case "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "¹", "²", "³":
+		return true
+	}
+	return false
+}
+
+// driveRoot reports the root of a drive or of the file system, D:\ or /.
+// A share's root, \\nas\share, is a folder the person chose and is valid.
+func driveRoot(folder string) bool {
+	clean := filepath.Clean(folder)
+	if runtime.GOOS != "windows" {
+		return clean == "/"
+	}
+	volume := filepath.VolumeName(clean)
+	if len(volume) == 2 && volume[1] == ':' && (clean == volume || clean == volume+`\`) {
+		return true
+	}
+	// An administrative share, \\host\C$, is that drive's root.
+	if rest, ok := strings.CutPrefix(clean, `\\`); ok {
+		parts := strings.Split(strings.TrimRight(rest, `\`), `\`)
+		if len(parts) == 2 && len(parts[1]) == 2 && parts[1][1] == '$' && (parts[1][0]|0x20 >= 'a' && parts[1][0]|0x20 <= 'z') {
+			return true
+		}
+	}
+	return false
+}
+
+// CheckFolder answers the folder as the archive keeps it, with a mapped
+// network drive spelled as its UNC path, or why it cannot be the archive:
+// it is no full path, it is a device path, or it is a drive's root. It reads
+// nothing in the folder.
+func CheckFolder(folder string) (string, error) {
+	folder = strings.TrimSpace(folder)
+	if err := validFolder(folder); err != nil {
+		return "", err
+	}
+	folder = filepath.Clean(universalName(filepath.Clean(folder)))
+	if err := validFolder(folder); err != nil {
+		return "", err
+	}
+	return folder, nil
 }
 
 func readSetting() setting {
@@ -132,25 +259,252 @@ func readSetting() setting {
 	if err != nil {
 		return setting{}
 	}
+	s := readSettingFile(path)
+	if s.Folder == "" {
+		return setting{}
+	}
+	return s
+}
+
+func readSettingFile(path string) setting {
 	raw, err := cas.ReadLimit(path, 4096)
 	if err != nil || len(raw) == 0 {
 		return setting{}
 	}
 	var s setting
-	if json.Unmarshal(raw, &s) != nil || s.Folder == "" || validFolder(s.Folder) != nil {
+	if json.Unmarshal(raw, &s) != nil {
 		return setting{}
 	}
-	s.Folder = filepath.Clean(s.Folder)
+	if s.Folder != "" && validFolder(s.Folder) == nil {
+		s.Folder = filepath.Clean(s.Folder)
+	} else {
+		s.Folder = ""
+	}
 	return s
 }
 
+// folderSetting reads the person's download.archive_folder setting in a
+// process that reads it through the config service (UseFolderSetting).
+// Each reading answers by ctx, the caller's deadline.
+type folderReader struct {
+	read  func(context.Context) (string, bool)
+	fresh func(context.Context) (string, bool)
+}
+
+func (r folderReader) value(ctx context.Context, fresh bool) (string, bool) {
+	if fresh {
+		return r.fresh(ctx)
+	}
+	return r.read(ctx)
+}
+
+// withoutDeadline adapts a reader that takes no context.
+func withoutDeadline(read func() (string, bool)) func(context.Context) (string, bool) {
+	if read == nil {
+		return nil
+	}
+	return func(context.Context) (string, bool) { return read() }
+}
+
+var folderSetting atomic.Pointer[folderReader]
+
+// UseFolderSetting makes read this process's source of the archive folder:
+// the config@2 setting download.archive_folder (rec.ArchiveFolderSetting,
+// architect ruling 2026-11-23, B3), "" when it is unset. read answers false
+// when the setting cannot be read now. Folder then uses the state file,
+// while write-back leaves pending work for a later pass. A readable setting
+// updates the folder in the state file for other readers, such as a model
+// provider or the command line. nil reads the state file alone.
+func UseFolderSetting(read func() (string, bool)) {
+	UseFreshFolderSetting(read, read)
+}
+
+// UseFreshFolderSetting supplies a live Config read for model archive
+// admission and preserves the existing cached source for ordinary reads.
+// UseFolderSettingContext is its form with readers that take the caller's
+// deadline.
+func UseFreshFolderSetting(read, fresh func() (string, bool)) {
+	UseFolderSettingContext(withoutDeadline(read), withoutDeadline(fresh))
+}
+
+// UseFolderSettingContext makes read and fresh this process's source of the
+// archive folder, with readers that answer by the caller's deadline. read
+// serves ordinary reads and fresh serves model archive admission; a nil
+// fresh is read. FolderContext and the archive's calls that carry a context
+// pass theirs; the background write-back passes none. A nil read removes
+// the source. release returns the process to the state file unless a later
+// call has replaced this source. A runtime that stops calls it, so no
+// reader of a stopped Config service outlives it (ruling 2026-12-06).
+func UseFolderSettingContext(read, fresh func(context.Context) (string, bool)) (release func()) {
+	if read == nil {
+		folderSetting.Store(nil)
+		return func() {}
+	}
+	if fresh == nil {
+		fresh = read
+	}
+	source := &folderReader{read: read, fresh: fresh}
+	folderSetting.Store(source)
+	return func() { folderSetting.CompareAndSwap(source, nil) }
+}
+
+type accountFolderSource struct {
+	state string
+	folderReader
+}
+
+var accountFolderSetting atomic.Pointer[accountFolderSource]
+
+// UseAccountFolderSetting supplies the account archive to an isolated
+// runtime that has no folder of its own (DL-R61). Its queue stays in the
+// runtime's state. Nil removes the inherited setting.
+func UseAccountFolderSetting(state string, read func() (string, bool)) {
+	UseFreshAccountFolderSetting(state, read, read)
+}
+
+// UseFreshAccountFolderSetting also refreshes the inherited account tier
+// when a model's destination is selected. UseAccountFolderSettingContext is
+// its form with readers that take the caller's deadline.
+func UseFreshAccountFolderSetting(state string, read, fresh func() (string, bool)) {
+	UseAccountFolderSettingContext(state, withoutDeadline(read), withoutDeadline(fresh))
+}
+
+// UseAccountFolderSettingContext is UseFreshAccountFolderSetting with
+// readers that answer by the caller's deadline. A nil fresh is read, and a
+// nil read removes the source. release removes this source unless a later
+// call has replaced it.
+func UseAccountFolderSettingContext(state string, read, fresh func(context.Context) (string, bool)) (release func()) {
+	if read == nil {
+		accountFolderSetting.Store(nil)
+		return func() {}
+	}
+	if fresh == nil {
+		fresh = read
+	}
+	source := &accountFolderSource{state: state, folderReader: folderReader{read: read, fresh: fresh}}
+	accountFolderSetting.Store(source)
+	return func() { accountFolderSetting.CompareAndSwap(source, nil) }
+}
+
+// projection remembers the last effective setting and whether it belongs
+// in the runtime's own state file.
+var projection struct {
+	sync.Mutex
+	folder  string
+	persist bool
+	done    bool
+}
+
+// refusedSettings keeps the setting values already logged as refused.
+var refusedSettings sync.Map
+
 // Folder is the download archive folder the person set, or "".
-func Folder() string { return readSetting().Folder }
+func Folder() string { return FolderContext(context.Background()) }
+
+// FolderContext is Folder with the setting read by ctx's deadline. A
+// reading ctx ends first answers the state file's folder.
+func FolderContext(ctx context.Context) string {
+	if folder, known := currentFolderContext(ctx); known {
+		return folder
+	}
+	return readSetting().Folder
+}
+
+// currentFolder distinguishes an unavailable Config read from a known
+// setting. Write-back needs that distinction before changing queued work.
+func currentFolder() (string, bool) { return currentFolderContext(context.Background()) }
+
+func currentFolderContext(ctx context.Context) (string, bool) {
+	folder, known, _ := readFolderSource(ctx, false)
+	return folder, known
+}
+
+// currentFolderSource keeps the matching Keep preference source with the
+// folder decision. A temporarily unreadable setting is distinct from unset.
+func currentFolderSource() (string, bool, *accountFolderSource) {
+	return readFolderSource(context.Background(), false)
+}
+
+func freshModelFolder() (string, bool, *accountFolderSource) {
+	return readFolderSource(context.Background(), true)
+}
+
+func readFolderSource(ctx context.Context, fresh bool) (string, bool, *accountFolderSource) {
+	read := folderSetting.Load()
+	if read == nil {
+		settingReadable()
+		return readSetting().Folder, true, nil
+	}
+	folder, known := read.value(ctx, fresh)
+	if !known {
+		return "", false, nil
+	}
+	if account := accountFolderSetting.Load(); account != nil && strings.TrimSpace(folder) == "" {
+		folder, known = account.value(ctx, fresh)
+		if !known {
+			return "", false, nil
+		}
+		settingReadable()
+		return projectFolder(folder, false), true, account
+	}
+	settingReadable()
+	return projectFolder(folder, true), true, nil
+}
+
+// projectFolder validates the selected folder and projects the runtime's
+// own setting. An inherited folder stays out of the state file so a later
+// start cannot import it as this runtime's own folder.
+func projectFolder(folder string, persist bool) string {
+	folder = strings.TrimSpace(folder)
+	if folder != "" {
+		if err := validFolder(folder); err != nil {
+			if _, seen := refusedSettings.LoadOrStore(folder, true); !seen {
+				logf("ignored the download archive setting: %v", err)
+			}
+			folder = ""
+		} else {
+			folder = filepath.Clean(folder)
+		}
+	}
+	projection.Lock()
+	same := projection.done && projection.folder == folder && projection.persist == persist
+	projection.folder, projection.persist, projection.done = folder, persist, true
+	projection.Unlock()
+	if !same && (!persist || readSetting().Folder != folder) {
+		if _, err := stateDir(); err == nil {
+			if persist {
+				if err := saveFolder(context.Background(), folder); err != nil {
+					logf("could not keep the download archive folder in its state file: %v", err)
+				}
+			}
+			discardOtherChosenFolders(folder)
+		}
+	}
+	return folder
+}
 
 // KeepCopies is Keep a copy of new downloads here: on unless the person
 // turned it off.
 func KeepCopies() bool {
-	s := readSetting()
+	if account, read := accountFolderSetting.Load(), folderSetting.Load(); account != nil && read != nil {
+		folder, known := read.read(context.Background())
+		if !known {
+			return false
+		}
+		if strings.TrimSpace(folder) == "" {
+			return keepFrom(account)
+		}
+	}
+	return keepFrom(nil)
+}
+
+func keepFrom(account *accountFolderSource) bool {
+	var s setting
+	if account == nil {
+		s = readSetting()
+	} else {
+		s = readSettingFile(filepath.Join(account.state, settingName))
+	}
 	return s.Keep == nil || *s.Keep
 }
 
@@ -175,17 +529,31 @@ func changeSetting(ctx context.Context, edit func(*setting)) error {
 
 // SetFolder saves the download archive folder; "" stops using one. A mapped
 // network drive is saved as its UNC path. Saving makes no request to the
-// folder. Another folder, or none, deletes the stored listing; none also
-// drops the write-back queue.
+// folder. Another folder, or none, deletes the stored listing. If a folder
+// callback is set, its current setting decides whether the folder is off.
 func SetFolder(ctx context.Context, folder string) error {
-	folder = strings.TrimSpace(folder)
+	if err := saveFolder(ctx, strings.TrimSpace(folder)); err != nil {
+		return err
+	}
+	folder, known := currentFolder()
+	if known {
+		discardOtherChosenFolders(folder)
+	}
+	dropQueueWhenOff(folder, known)
+	return nil
+}
+
+// saveFolder persists one observed folder without reading Config again or
+// deciding whether to discard the queue.
+func saveFolder(ctx context.Context, folder string) error {
 	if folder != "" {
-		if err := validFolder(folder); err != nil {
+		checked, err := CheckFolder(folder)
+		if err != nil {
 			return err
 		}
-		folder = filepath.Clean(universalName(filepath.Clean(folder)))
+		folder = checked
 	}
-	before := Folder()
+	before := readSetting().Folder
 	if err := changeSetting(ctx, func(s *setting) { s.Folder = folder }); err != nil {
 		return err
 	}
@@ -193,12 +561,11 @@ func SetFolder(ctx context.Context, folder string) error {
 		removeIndex()
 		renewAll()
 	}
-	dropQueueWhenOff()
 	return nil
 }
 
-// SetKeep saves Keep a copy of new downloads here. Off drops the write-back
-// queue, so OA writes nothing in the folder.
+// SetKeep saves Keep a copy of new downloads here. Off drops ordinary
+// write-back; it does not stop copies the person chose separately.
 func SetKeep(ctx context.Context, keep bool) error {
 	if err := changeSetting(ctx, func(s *setting) {
 		s.Keep = nil
@@ -208,7 +575,12 @@ func SetKeep(ctx context.Context, keep bool) error {
 	}); err != nil {
 		return err
 	}
-	dropQueueWhenOff()
+	if keep {
+		folder, known := currentFolder()
+		dropQueueWhenOff(folder, known)
+	} else {
+		dropWriteBackQueue()
+	}
 	return nil
 }
 
@@ -336,47 +708,62 @@ func badPath(folder, sha string) (string, error) {
 	return filepath.Join(folder, "sha256", ".bad", sha), nil
 }
 
-// quarantine moves OA's content-name entry for sha, whose bytes or size
-// differ from its name, to sha256\.bad\<sha> with one log line, so the next
+// quarantine moves OA's content-name entry for sha, whose bytes have been
+// proved to differ from its name, to sha256\.bad\<sha>, so the next
 // write-back can put the right bytes there. An occupied destination or an
 // uncertain occurrence leaves the source in place.
-func quarantine(ctx context.Context, folder, sha, occurrence string, cause error) bool {
+func quarantine(ctx context.Context, folder, sha, occurrence string, cause error, checkSetting func() error) error {
 	entry, err := entryPath(folder, sha)
 	if err != nil {
-		return false
+		return err
 	}
 	bad, _ := badPath(folder, sha)
 	rejected.Store(entry, struct{}{})
 	if beforeQuarantine != nil {
 		beforeQuarantine()
 	}
-	if Folder() != folder {
-		logf("skipped %s: %v; it stays in place: %v", entry, cause, errStopped)
-		return false
+	if checkSetting != nil {
+		err = checkSetting()
+	} else if Folder() != folder {
+		err = errStopped
 	}
-	if err := retireArchiveMember(ctx, folder, sha, occurrence); err != nil {
-		logf("skipped %s: %v; it stays in place: %v", entry, cause, err)
-		return false
+	if err == nil {
+		err = retireArchiveMemberWhile(ctx, folder, sha, occurrence, checkSetting)
+	}
+	if err != nil {
+		if !errors.Is(err, errFolderUnreadable) {
+			logf("skipped %s: %v; it stays in place: %v", entry, cause, err)
+		}
+		return err
 	}
 	logf("moved %s to %s: %v", entry, bad, cause)
-	return true
+	return nil
 }
 
 var errArchiveOccurrence = errors.New("the checked archive member occurrence could not be held")
 var beforeQuarantine func()
 
 func retireArchiveMember(ctx context.Context, folder, sha, occurrence string) error {
+	return retireArchiveMemberWhile(ctx, folder, sha, occurrence, nil)
+}
+
+func retireArchiveMemberWhile(ctx context.Context, folder, sha, occurrence string, checkSetting func() error) error {
 	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
 	held := make(chan struct{})
 	done := make(chan error, 1)
 	go func() {
 		done <- retireHeldArchiveMember(ctx, folder, sha, occurrence, func() error {
-			if Folder() != folder {
+			if checkSetting == nil && Folder() != folder {
 				return errStopped
 			}
 			select {
 			case held <- struct{}{}:
+				if checkSetting != nil {
+					if err := checkSetting(); err != nil {
+						return err
+					}
+				}
 				return ctx.Err()
 			case <-ctx.Done():
 				return errSlow
@@ -395,41 +782,163 @@ func retireArchiveMember(ctx context.Context, folder, sha, occurrence string) er
 	}
 }
 
-// Prove a mismatch on the current held member when a caller has no read
-// observation of its own. A queued rejection carries no file identity.
-func currentCorruptMember(ctx context.Context, folder, sha string, size int64) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, stallLimit)
-	defer cancel()
-	held, info, key, err := openArchiveMember(ctx, folder, "sha256/"+sha, true, probeTimeout)
+// A cancelled foreground proof keeps its slot until the held work returns.
+// The background writer already serializes its own attempts.
+var foregroundArchiveHash = make(chan struct{}, 1)
+
+// archiveProofWork owns the foreground proof's held file and any native
+// operation that can outlive its bounded result.
+type archiveProofWork struct {
+	pending sync.WaitGroup
+	held    *restoreFile
+	sidecar *restoreFile
+}
+
+func (work *archiveProofWork) dispose() {
+	// Start the close even when a read is outstanding. The slot accounts for
+	// both the close and the read until they have each returned.
+	if work.held != nil {
+		_ = work.held.Close()
+	}
+	if work.sidecar != nil {
+		_ = work.sidecar.Close()
+	}
+	work.pending.Wait()
+}
+
+type archiveProofReader struct {
+	work   *archiveProofWork
+	source io.Reader
+	waiter stallFile
+}
+
+func (r *archiveProofReader) Read(p []byte) (int, error) {
+	if r.waiter.stalled.Load() {
+		return 0, errStalled
+	}
+	buf := make([]byte, len(p))
+	r.work.pending.Add(1)
+	n, err := r.waiter.wait(func() (int, error) {
+		defer r.work.pending.Done()
+		return r.source.Read(buf)
+	})
+	copy(p, buf[:n])
+	return n, err
+}
+
+func currentCorruptMember(ctx context.Context, folder, sha, expected string) (string, error) {
+	if ctx.Done() == nil {
+		return measureCorruptMember(ctx, folder, sha, expected, nil)
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	select {
+	case foregroundArchiveHash <- struct{}{}:
+	default:
+		return "", errSlow
+	}
+	type result struct {
+		key string
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		var work archiveProofWork
+		key, err := measureCorruptMember(ctx, folder, sha, expected, &work)
+		answer := result{key, err}
+		abandoned := errors.Is(err, errSlow) || errors.Is(err, errStalled)
+		if abandoned {
+			// The caller can fall through on the individual I/O bound while
+			// the slot remains held through native disposal.
+			done <- answer
+		}
+		work.dispose()
+		<-foregroundArchiveHash
+		if !abandoned {
+			done <- answer
+		}
+	}()
+	select {
+	case answer := <-done:
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		return answer.key, answer.err
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+}
+
+// An expected occurrence, when known, prevents verification of a different
+// file than the one the caller observed.
+func measureCorruptMember(ctx context.Context, folder, sha, expected string, work *archiveProofWork) (string, error) {
+	member := "sha256/" + sha
+	held, info, key, err := openArchiveMemberOwned(ctx, folder, member, true, probeTimeout, work)
 	if err != nil {
 		return "", err
 	}
 	readStalled := false
-	defer func() {
-		if readStalled {
-			go held.Close()
-		} else {
-			_ = held.Close()
-		}
-	}()
-	if size >= 0 && info.Size() != size {
-		return key, nil
+	if work != nil {
+		work.held = held
+	} else {
+		defer func() {
+			if readStalled {
+				go held.Close()
+			} else {
+				_ = held.Close()
+			}
+		}()
 	}
-	sum := sha256.New()
-	n, err := io.Copy(sum, readerContext{ctx, &stallFile{f: held.File}})
+	if !info.Mode().IsRegular() || (expected != "" && key != expected) {
+		return "", errArchiveOccurrence
+	}
+	var hashReader io.Reader
+	if work == nil {
+		hashReader = archiveMemberHashReader(&stallFile{f: held.File})
+	} else {
+		hashReader = &archiveProofReader{work: work, source: archiveMemberHashReader(held.File)}
+	}
+	actual, err := hashArchiveMember(ctx, hashReader, info.Size())
 	readStalled = errors.Is(err, errStalled)
-	if err != nil || n != info.Size() {
-		return "", errors.Join(err, errArchiveOccurrence)
+	if err != nil {
+		return "", err
 	}
-	if actual := hex.EncodeToString(sum.Sum(nil)); actual == sha {
+	if actual == sha {
 		return "", nil
 	}
-	after, err := archiveOccurrence(held)
+	_, _, after, err := openArchiveMemberOwned(ctx, folder, member, false, probeTimeout, work)
 	if err != nil || after != key {
 		return "", errors.Join(err, errArchiveOccurrence)
 	}
 	return key, nil
 }
+
+// hashArchiveMember verifies the initial size, including EOF at its end.
+// A progressing background proof uses per-read stalls and no metadata timer
+// as the deadline for the whole content hash.
+func hashArchiveMember(ctx context.Context, source io.Reader, size int64) (string, error) {
+	reader := readerContext{ctx, source}
+	sum := sha256.New()
+	n, err := io.Copy(sum, io.LimitReader(reader, size))
+	if err != nil || n != size {
+		return "", errors.Join(err, errArchiveOccurrence)
+	}
+	var extra [1]byte
+	if _, err := io.ReadFull(reader, extra[:]); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return "", errArchiveOccurrence
+		}
+		return "", errors.Join(err, errArchiveOccurrence)
+	}
+	if err := ctx.Err(); err != nil {
+		return "", errors.Join(err, errArchiveOccurrence)
+	}
+	return hex.EncodeToString(sum.Sum(nil)), nil
+}
+
+// archiveMemberHashReader lets tests pace the existing held-member hash reads.
+var archiveMemberHashReader = func(r io.Reader) io.Reader { return r }
 
 // rejected holds entries whose bytes or reads failed in this process.
 var rejected sync.Map
@@ -449,35 +958,118 @@ func reject(entry string, cause error) {
 // process is rehashed and continued. Fill removes dst after a failed copy,
 // except when ctx ends.
 func Fill(ctx context.Context, w Want, dst string, progress func(done, total int64)) (int64, bool) {
+	n, ok, _ := FillAllowed(ctx, w, dst, nil, progress)
+	return n, ok
+}
+
+// FillAllowed is Fill taking only a candidate whose provenance allow
+// accepts, and returning the provenance of the one it filled from (DL-R54).
+// OA's content-name entry carries the bounds its sidecar names; one without
+// a sidecar, and every file of the person's own, is open. An entry whose
+// sidecar cannot be read is taken by nobody, with one log line. A candidate
+// allow refuses is passed over as if it were not there: no copy, no count and
+// no log line. A nil allow accepts every bound.
+func FillAllowed(ctx context.Context, w Want, dst string, allow func([]provenance.Bound) bool, progress func(done, total int64)) (int64, bool, []provenance.Bound) {
+	n, ok, bounds := fillFrom(ctx, w, dst, allow, nil, false, progress)
+	if !ok {
+		return n, ok, nil
+	}
+	return n, ok, bounds
+}
+
+// FillResume is FillAllowed for a download that keeps what it copied
+// (download DL-R57). Bytes already in dst, from an earlier copy or from the
+// download's own sources, are rehashed and continued. opening is told each
+// candidate's provenance before its first byte is copied, and a candidate it
+// refuses is not copied. A copy that stalls or fails to read leaves dst in
+// place for the sources to continue; only differing bytes are removed. The
+// bounds returned are those of every candidate that copied into dst, filled
+// or not: a superset of where dst's bytes came from.
+func FillResume(ctx context.Context, w Want, dst string, allow func([]provenance.Bound) bool, opening func([]provenance.Bound) error, progress func(done, total int64)) (int64, bool, []provenance.Bound) {
+	return fillFrom(ctx, w, dst, allow, opening, true, progress)
+}
+
+func fillFrom(ctx context.Context, w Want, dst string, allow func([]provenance.Bound) bool, opening func([]provenance.Bound) error, keep bool, progress func(done, total int64)) (int64, bool, []provenance.Bound) {
 	sha := w.hex()
-	folder := Folder()
+	folder := FolderContext(ctx)
 	if folder == "" || !validSHA256Hex(sha) || copiesLeft(sha) == 0 || ctx.Err() != nil {
-		return 0, false
+		return 0, false, nil
+	}
+	bounds := map[string][]provenance.Bound{}
+	// admitted keeps the candidates this download may take, before any is
+	// counted or copied, so a refused one changes nothing that follows.
+	admitted := func(found []candidate) ([]candidate, bool) {
+		var out []candidate
+		skippedManaged := false
+		for _, c := range found {
+			var b []provenance.Bound
+			managed := strings.EqualFold(c.relative, "sha256/"+sha)
+			if managed {
+				got, _, err := readSidecar(ctx, folder, sha)
+				if err != nil {
+					if !errors.Is(err, errUnreadableProvenance) {
+						err = fmt.Errorf("%w: %v", errUnreadableProvenance, err)
+					}
+					logf("skipped %s: %v", c.path, err)
+					continue
+				}
+				b = got
+			}
+			if allow != nil && !allow(b) {
+				continue
+			}
+			if managed && !w.sizeFits(c.info.Size()) {
+				// Confirm the content name without changing this job's partial.
+				checkCtx, cancel := context.WithTimeout(ctx, stallLimit)
+				key, err := currentCorruptMember(checkCtx, folder, sha, c.key)
+				cancel()
+				if err == nil && key != "" {
+					_ = quarantine(ctx, folder, sha, key, errDiffers, nil)
+				} else {
+					logf("skipped %s: %v", c.path, errors.Join(errSizeDiffers, err))
+				}
+				skippedManaged = true
+				continue
+			}
+			bounds[c.relative] = b
+			out = append(out, c)
+		}
+		return out, skippedManaged
 	}
 	found, skipManaged := scanSources(ctx, folder, w, copiesLeft(sha), false)
+	found, skippedSize := admitted(found)
+	skipManaged = skipManaged || skippedSize
 	if len(found) == 0 && ctx.Err() == nil && !quiet(folder) {
 		// A walk runs only in a folder that answers the probe now.
 		if info, err := statWithin(ctx, folder); errors.Is(err, errSlow) {
 			silence(folder)
-			return 0, false
+			return 0, false, nil
 		} else if err != nil || !info.IsDir() {
-			return 0, false
+			return 0, false, nil
 		}
 		if done := LookFor([]Want{w}); done != nil {
 			select {
 			case <-done:
 			case <-ctx.Done():
-				return 0, false
+				return 0, false, nil
 			}
 			// A new listing clears global rejections. This Fill still
 			// excludes the managed member it rejected before the walk.
 			found, _ = scanSources(ctx, folder, w, copiesLeft(sha), skipManaged)
+			found, _ = admitted(found)
 		}
 	}
+	var copied []provenance.Bound
 	for _, source := range found {
 		if copiesLeft(sha) == 0 {
 			break
 		}
+		if opening != nil {
+			if err := opening(bounds[source.relative]); err != nil {
+				continue
+			}
+		}
+		copied = provenance.Canonical(append(copied, bounds[source.relative]...))
 		countCopy(sha)
 		size := w.Bytes
 		if size <= 0 {
@@ -493,13 +1085,13 @@ func Fill(ctx context.Context, w Want, dst string, progress func(done, total int
 			}
 			return archiveRead(held), nil
 		}
-		computed, err := copyArchiveEntry(ctx, open, dst, sha, size, func(done int64) {
+		computed, err := copyArchiveEntryKeeping(ctx, open, dst, sha, size, func(done int64) {
 			if progress != nil {
 				progress(done, size)
 			}
-		}, nil)
+		}, nil, keep)
 		if ctx.Err() != nil {
-			return 0, false
+			return 0, false, copied
 		}
 		// The hash holds for the file's size and time only when the copy saw
 		// them unchanged.
@@ -514,10 +1106,17 @@ func Fill(ctx context.Context, w Want, dst string, progress func(done, total int
 			// Only failed copies count against the download's next fill.
 			renew(sha)
 			logf("served %s from %s", sha, source.path)
-			return size, true
+			if keep {
+				return size, true, copied
+			}
+			return size, true, bounds[source.relative]
 		}
 		if source.relative == "sha256/"+sha && errors.Is(err, errDiffers) {
-			quarantine(ctx, folder, sha, source.key, err)
+			if computed != "" && computed != sha {
+				_ = quarantine(ctx, folder, sha, source.key, err, nil)
+			} else {
+				logf("skipped %s: %v", source.path, err)
+			}
 			continue
 		}
 		reject(source.path, err)
@@ -526,10 +1125,10 @@ func Fill(ctx context.Context, w Want, dst string, progress func(done, total int
 		giveUp(sha)
 		logf("%s has no candidate left; it downloads", sha)
 	}
-	return 0, false
+	return 0, false, copied
 }
 
-// errDiffers marks archive bytes whose size or SHA-256 differs.
+// errDiffers marks a copy whose size or SHA-256 differs.
 var errDiffers = errors.New("its bytes differ from the wanted SHA-256")
 
 // errSizeDiffers marks a content-name entry whose size differs from the
@@ -544,6 +1143,14 @@ var errSizeDiffers = errors.New("its size differs from the wanted download")
 // Any failure except cancellation removes dst. computed is the SHA-256 of
 // the whole entry when this call read all of it from the start, else "".
 func copyArchiveEntry(ctx context.Context, open func() (entryFile, error), dst, sha string, bytes int64, progress func(int64), check func(entryFile) bool) (computed string, err error) {
+	return copyArchiveEntryKeeping(ctx, open, dst, sha, bytes, progress, check, false)
+}
+
+// copyArchiveEntryKeeping is copyArchiveEntry that, with keep, leaves dst in
+// place after a failure other than differing bytes: the bytes it holds are a
+// prefix the download continues from another candidate or from its sources,
+// and the digest over the whole file decides (download DL-R57).
+func copyArchiveEntryKeeping(ctx context.Context, open func() (entryFile, error), dst, sha string, bytes int64, progress func(int64), check func(entryFile) bool, keep bool) (computed string, err error) {
 	if err := os.MkdirAll(filepath.Dir(dst), 0700); err != nil {
 		return "", err
 	}
@@ -561,7 +1168,7 @@ func copyArchiveEntry(ctx context.Context, open func() (entryFile, error), dst, 
 		if out != nil {
 			out.Close()
 		}
-		if err != nil && ctx.Err() == nil {
+		if err != nil && ctx.Err() == nil && (!keep || errors.Is(err, errDiffers)) {
 			os.Remove(dst)
 		}
 	}()
@@ -700,9 +1307,65 @@ func Keep(source, sha string) { KeepFor(source, sha, "") }
 // by its name and starts the write-back; app names the program whose
 // download it was, for the bytes-written count. The file must keep its
 // bytes until the copy is written; a file gone or changed by then leaves
-// the queue.
-func KeepFor(source, sha, app string) {
-	if !validSHA256Hex(sha) || Folder() == "" || !KeepCopies() {
+// the queue. Its caller states the bytes are open: they are queued with an
+// open provenance (DL-R54). A copy queued with no provenance at all, as an
+// earlier runtime queued it, is dropped by the write-back.
+func KeepFor(source, sha, app string) { keepQueued(source, sha, app, nil, true) }
+
+// KeepBoundedFor is KeepFor with the provenance of the file's bytes, which
+// the write-back puts beside the entry before the entry itself (DL-R54).
+func KeepBoundedFor(source, sha, app string, bounds []provenance.Bound) {
+	keepQueued(source, sha, app, bounds, true)
+}
+
+// ChosenState reports the state and byte progress of a copy the person chose.
+// State is in_archive, copying, waiting, no_room or no_archive. A partial
+// counts toward progress, never toward in_archive.
+type ChosenState struct {
+	State       string
+	Done, Total int64
+}
+
+// KeepChosen queues a verified local file with its recorded provenance. Use
+// an empty, non-nil bounds list for a file recorded as open. An empty source
+// reads the digest's state and resumes a pending copy. This does not depend
+// on the ordinary Keep setting or queue limits.
+func KeepChosen(source, sha string, bounds []provenance.Bound) (ChosenState, error) {
+	if !validSHA256Hex(sha) {
+		return ChosenState{}, errBadDigest
+	}
+	folder, known := currentFolder()
+	if !known {
+		return ChosenState{}, errFolderUnreadable
+	}
+	if folder == "" {
+		return ChosenState{State: "no_archive"}, nil
+	}
+	queue, err := queueDir()
+	if err != nil {
+		return ChosenState{}, err
+	}
+	if source != "" {
+		if bounds == nil || provenance.Check(bounds) != nil {
+			logf("not kept %s: %v", sha, errUnreadableProvenance)
+			return ChosenState{}, errUnreadableProvenance
+		}
+		if err := queueChosen(queue, folder, sha, source, bounds); err != nil {
+			return ChosenState{}, err
+		}
+	}
+	return chosenState(queue, folder, sha)
+}
+
+func keepQueued(source, sha, app string, bounds []provenance.Bound, bounded bool) {
+	if !validSHA256Hex(sha) {
+		return
+	}
+	folder, known := currentFolder()
+	if !known {
+		folder = readSetting().Folder
+	}
+	if folder == "" || !KeepCopies() {
 		return
 	}
 	if info, err := os.Stat(source); err != nil || !info.Mode().IsRegular() || info.Size() < keepMinBytes {
@@ -716,18 +1379,48 @@ func KeepFor(source, sha, app string) {
 		logf("not kept %s: %v", sha, err)
 		return
 	}
+	queued, err := queueVerifiedCopy(queue, sha, source, app, bounds, bounded, known)
+	if err != nil {
+		logf("not kept %s: %v", sha, err)
+		return
+	}
+	if queued {
+		ResumeWrites()
+	}
+}
+
+var enqueueMu sync.Mutex
+
+func queueVerifiedCopy(queue, sha, source, app string, bounds []provenance.Bound, bounded, known bool) (bool, error) {
+	enqueueMu.Lock()
+	defer enqueueMu.Unlock()
 	pending := filepath.Join(queue, sha)
+	if !known {
+		// With the setting unreadable, only a new entry can be queued.
+		// Preserve an earlier copy and any metadata from an interrupted enqueue.
+		for _, suffix := range []string{"", ".source", ".app", ".at", queueBoundSuffix, queueBoundSuffix + ".partial"} {
+			if _, err := os.Lstat(pending + suffix); !errors.Is(err, os.ErrNotExist) {
+				return false, err
+			}
+		}
+	}
+	// The provenance is queued before the copy is, so no copy is ever
+	// written without it.
+	if bounded {
+		if err := queueBound(pending, bounds); err != nil {
+			return false, err
+		}
+	}
 	if _, err := os.Lstat(pending); errors.Is(err, os.ErrNotExist) {
 		if err := os.WriteFile(pending+".source", []byte(source), 0600); err != nil {
-			logf("not kept %s: %v", sha, err)
-			return
+			return false, err
 		}
 	}
 	if app = cleanApp(app); app != "" {
 		os.WriteFile(pending+".app", []byte(app), 0600)
 	}
 	stampQueued(queue, sha)
-	ResumeWrites()
+	return true, nil
 }
 
 // cleanApp is app as the bytes-written count keeps it: printable and at
@@ -749,21 +1442,25 @@ var writes writer
 // ResumeWrites starts the archive write-back for queued downloads. The
 // download service calls it when it starts and with every download; a
 // queued copy resumes where it stopped.
-func ResumeWrites() {
+func ResumeWrites() { resumeWrites() }
+
+// resumeWrites reports whether this caller ran the writer to settlement.
+func resumeWrites() bool {
 	w := &writes
 	w.mu.Lock()
 	if w.running {
 		w.again = true
 		w.mu.Unlock()
-		return
+		return false
 	}
 	w.running = true
 	w.mu.Unlock()
 	if writeAsync {
 		go w.run()
-	} else {
-		w.run()
+		return false
 	}
+	w.run()
+	return true
 }
 
 func (w *writer) run() {
@@ -782,42 +1479,109 @@ func (w *writer) run() {
 	}
 }
 
-// dropQueueWhenOff empties the write-back queue when no archive is set or
-// Keep a copy of new downloads here is off, so it holds no disk. It writes
-// nothing to the archive; only the download service does.
-func dropQueueWhenOff() {
-	if Folder() != "" && KeepCopies() {
+// dropQueueWhenOff clears ordinary write-back when no archive is set or
+// Keep a copy of new downloads here is off.
+func dropQueueWhenOff(folder string, known bool) {
+	if !known || folder != "" && KeepCopies() {
 		return
 	}
+	dropWriteBackQueue()
+}
+
+func dropWriteBackQueue() {
 	queue, err := queueDir()
 	if err != nil {
 		return
 	}
 	for _, item := range readQueue(queue) {
-		removeQueued(queue, item)
+		if item.chosen == nil {
+			removeQueued(queue, item)
+		}
 	}
 }
+
+// archiveFolderUnavailable marks a write-back that paused on an
+// unreadable setting. The next reading that succeeds resumes it: a Config
+// change, a download, a Panel read or any other archive event reads the
+// setting. The pending copies stay queued meanwhile.
+var archiveFolderUnavailable atomic.Bool
+
+// pauseWriteBack records a write-back stopped by an unreadable setting,
+// with one log line per pause.
+func pauseWriteBack() {
+	if !archiveFolderUnavailable.Swap(true) {
+		logf("archive write-back paused: %v", errFolderUnreadable)
+	}
+}
+
+// settingReadable resumes a paused write-back. A running writer makes
+// one more pass. Otherwise the writer starts on its own goroutine: the
+// reader may hold the queue's or the observer's lock.
+func settingReadable() {
+	if !archiveFolderUnavailable.CompareAndSwap(true, false) {
+		return
+	}
+	logf("archive write-back resumes: the download archive folder setting was read")
+	w := &writes
+	w.mu.Lock()
+	if w.running {
+		w.again = true
+		w.mu.Unlock()
+		return
+	}
+	w.running = true
+	w.mu.Unlock()
+	settled := resumedAfterRead
+	go func() {
+		w.run()
+		if settled != nil {
+			settled()
+		}
+	}()
+}
+
+// resumedAfterRead lets tests see a resumed writer settle when the
+// write-back runs in its caller's goroutine.
+var resumedAfterRead func()
 
 // writeQueued copies each queued file into the archive, oldest first,
 // after the queue's age and size limits. It stops at the first unreachable
 // or stalled archive, keeping the queue for the next start; with no archive
-// set, or with Keep a copy of new downloads here off, it drops the queue so
-// it holds no disk. A SHA-256 the listing records under another name leaves
-// the queue unwritten.
+// set, or with Keep a copy of new downloads here off, it drops ordinary
+// items so they hold no disk. A SHA-256 the listing records under another
+// name leaves the ordinary queue unwritten. A chosen item requires a
+// verified content-name entry with its recorded provenance.
 func writeQueued() {
 	queue, err := queueDir()
 	if err != nil {
 		return
 	}
-	items := readQueue(queue)
-	folder := Folder()
-	if folder == "" || !KeepCopies() {
-		for _, item := range items {
-			removeQueued(queue, item)
-		}
+	owner := modelWriterFor(queue)
+	folder, known, account := currentFolderSource()
+	if !known {
+		pauseWriteBack()
 		return
 	}
+	items := readQueue(queue)
+	keep := keepFrom(account)
+	if folder == "" || !keep {
+		chosen := items[:0]
+		for _, item := range items {
+			if item.chosen == nil {
+				removeQueued(queue, item)
+			} else {
+				chosen = append(chosen, item)
+			}
+		}
+		items = chosen
+	}
 	for _, item := range pruneQueue(queue, items) {
+		if item.chosen != nil {
+			if !writeChosen(queue, folder, keep, item, owner) {
+				return
+			}
+			continue
+		}
 		if held, ok := indexHolds(folder, item.sha); ok {
 			dropQueued(queue, item, "the archive holds it as "+held)
 			continue
@@ -827,10 +1591,27 @@ func writeQueued() {
 			dropQueued(queue, item, "the downloaded file is gone")
 			continue
 		}
-		err = writeEntryFor(item.source, folder, item.sha, info.Size(), item.app)
+		bounds, bounded, berr := queuedBound(queue, item.sha)
+		if berr != nil {
+			dropQueued(queue, item, "its provenance cannot be read")
+			continue
+		}
+		// A copy an earlier runtime queued carries no provenance. Written
+		// without one it would read as open and serve any app; written with
+		// one no job may reuse, it would hold the content name against the
+		// next copy of the same bytes, which arrives with its provenance.
+		// It is dropped, and the next verified download of these bytes
+		// queues them again (DL-R54).
+		if !bounded {
+			dropQueued(queue, item, "it was queued without its provenance")
+			continue
+		}
+		err = writeEntryBounded(item.source, folder, item.sha, info.Size(), item.app, bounds, bounded)
 		if errors.Is(err, errStopped) {
 			for _, rest := range readQueue(queue) {
-				removeQueued(queue, rest)
+				if rest.chosen == nil {
+					removeQueued(queue, rest)
+				}
 			}
 			return
 		}
@@ -843,6 +1624,10 @@ func writeQueued() {
 			continue
 		}
 		if err != nil {
+			if errors.Is(err, errFolderUnreadable) {
+				pauseWriteBack()
+				return
+			}
 			logf("not kept %s yet: %v", item.sha, err)
 			return
 		}
@@ -854,6 +1639,19 @@ func writeQueued() {
 // changed or Keep a copy of new downloads here was turned off.
 var errStopped = errors.New("the download archive no longer keeps copies here")
 
+var errFolderUnreadable = errors.New("the download archive folder setting could not be read")
+
+func checkWriteBackFolder(folder string) error {
+	current, known := currentFolder()
+	if !known {
+		return errFolderUnreadable
+	}
+	if current != folder || !KeepCopies() {
+		return errStopped
+	}
+	return nil
+}
+
 // beforeRename runs just before writeEntry's last checks; tests use it to
 // change the folder while a copy is written.
 var beforeRename func()
@@ -862,34 +1660,71 @@ var beforeRename func()
 // continuing a partial already there, and renames it into place only when
 // the SHA-256 of every byte in the partial, the earlier ones read back from
 // the archive, equals sha. A differing partial is removed and written again
-// from the start once. Before the rename the setting is read again: a
-// stopped write-back removes its partial, and an entry that appeared
-// meanwhile is left as it is.
+// from the start once. Before the rename the setting is read again. An
+// unreadable setting leaves the partial, a confirmed stop removes it, and
+// an entry that appeared meanwhile is left as it is.
 func writeEntry(source, folder, sha string, size int64) error {
 	return writeEntryFor(source, folder, sha, size, "")
 }
 
 // writeEntryFor is writeEntry counting the bytes it writes for app.
 func writeEntryFor(source, folder, sha string, size int64, app string) error {
+	return writeEntryBounded(source, folder, sha, size, app, nil, false)
+}
+
+// writeEntryBounded is writeEntryFor that, when bounded, puts the copy's
+// provenance beside the entry before renaming the entry into place, so
+// the entry is never readable without it (DL-R54).
+func writeEntryBounded(source, folder, sha string, size int64, app string, bounds []provenance.Bound, bounded bool) error {
+	return writeEntryWith(source, folder, sha, size, app, bounds, bounded, nil)
+}
+
+// writeEntryWith is the one publication of a write-back copy: the partial,
+// its provenance and the rename. A chosen copy passes its own stop check,
+// progress and remainder reserve; it publishes the same way.
+func writeEntryWith(source, folder, sha string, size int64, app string, bounds []provenance.Bound, bounded bool, choice *chosenWrite) error {
 	ctx := context.Background()
+	checkFolder := func() error { return checkWriteBackFolder(folder) }
+	var progress func(int64)
+	var reserve func(int64) error
+	if choice != nil {
+		checkFolder = choice.current
+		progress = choice.progress
+		reserve = func(remaining int64) error { return CheckWriteSpace(folder, remaining) }
+		if err := checkFolder(); err != nil {
+			return err
+		}
+	}
 	entry, err := entryPath(folder, sha)
 	if err != nil {
 		return err
 	}
+	model := choice != nil && choice.admit != nil
+	stat := os.Stat
+	if model {
+		stat = os.Lstat
+	}
 	_, wasRejected := rejected.Load(entry)
-	info, err := statWithin(ctx, entry)
+	info, err := probeWithin(ctx, stat, entry)
 	switch {
+	case err == nil && model:
+		// The chosen writer reopens and verifies this occurrence. Only a
+		// publication to an absent name can reach its commit admission.
+		return nil
 	case err == nil && !wasRejected && info.Mode().IsRegular() && info.Size() == size:
 		return nil
 	case err == nil:
-		key, err := currentCorruptMember(ctx, folder, sha, size)
+		key, err := currentCorruptMember(ctx, folder, sha, "")
 		if err != nil {
 			return err
 		}
 		if key == "" {
 			return nil
 		}
-		if !quarantine(ctx, folder, sha, key, errDiffers) {
+		if err := quarantine(ctx, folder, sha, key, errDiffers, checkFolder); err != nil {
+			if errors.Is(err, errStopped) || errors.Is(err, errFolderUnreadable) {
+				return err
+			}
 			return nil
 		}
 	case !errors.Is(err, os.ErrNotExist):
@@ -898,8 +1733,10 @@ func writeEntryFor(source, folder, sha string, size int64, app string) error {
 	if !Reachable(folder) {
 		return errors.New("the folder is not reachable")
 	}
-	if err := CheckWriteSpace(folder, size); err != nil {
-		return err
+	if reserve == nil {
+		if err := CheckWriteSpace(folder, size); err != nil {
+			return err
+		}
 	}
 	if err := os.MkdirAll(filepath.Dir(entry), 0755); err != nil {
 		return err
@@ -908,10 +1745,17 @@ func writeEntryFor(source, folder, sha string, size int64, app string) error {
 	if err := refuseLinks(ctx, filepath.Dir(entry), entry, partial); err != nil {
 		return err
 	}
-	err = writePartial(source, partial, sha, size)
+	err = writePartialProgress(source, partial, sha, size, progress, reserve)
 	if errors.Is(err, errResumeDiffers) {
+		if reserve != nil {
+			// An invalid prefix gives no credit. Preserve it until the
+			// archive can reserve a complete new copy.
+			if err := reserve(size); err != nil {
+				return err
+			}
+		}
 		os.Remove(partial)
-		err = writePartial(source, partial, sha, size)
+		err = writePartialProgress(source, partial, sha, size, progress, reserve)
 	}
 	if errors.Is(err, errResumeDiffers) {
 		err = errDiffers
@@ -925,16 +1769,42 @@ func writeEntryFor(source, folder, sha string, size int64, app string) error {
 	if beforeRename != nil {
 		beforeRename()
 	}
-	if Folder() != folder || !KeepCopies() {
-		os.Remove(partial)
-		return errStopped
+	// The runtime can supply a folder reading up to two seconds old.
+	// The existence probe, provenance update and rename have no shared
+	// deadline. A later name or link change can still cause replacement
+	// or redirection. The queue retains interrupted work for retry.
+	// Provenance left without a content entry makes no copy available.
+	// Two writers of one name write the same bytes; the later sidecar
+	// decides whether the entry reads as open or bounded (ruling AN).
+	if err := checkFolder(); err != nil {
+		if errors.Is(err, errStopped) {
+			os.Remove(partial)
+		}
+		return err
 	}
 	if _, err := probeWithin(ctx, os.Lstat, entry); !errors.Is(err, os.ErrNotExist) {
 		os.Remove(partial)
 		logf("left %s as it is: it appeared while the copy was written", entry)
 		return err
 	}
-	if err := os.Rename(partial, entry); err != nil {
+	if choice != nil && choice.admit != nil {
+		if err := choice.admit(); err != nil {
+			return err
+		}
+	}
+	switch {
+	case bounded && len(bounds) > 0:
+		if err := writeSidecar(ctx, folder, sha, bounds); err != nil {
+			return err
+		}
+	case bounded:
+		// Open bytes need no sidecar: an entry without one is open. A
+		// sidecar left from an earlier entry goes first.
+		if err := removeSidecar(ctx, folder, sha); err != nil {
+			return err
+		}
+	}
+	if err := renameEntry(partial, entry); err != nil {
 		return err
 	}
 	rejected.Delete(entry)
@@ -946,10 +1816,21 @@ func writeEntryFor(source, folder, sha string, size int64, app string) error {
 	return nil
 }
 
+// renameEntry publishes a verified partial; tests use it to fail or race
+// the rename.
+var renameEntry = os.Rename
+
+// writeBackSource lets tests interrupt or count the copied remainder.
+var writeBackSource = func(r io.Reader) io.Reader { return r }
+
 // errResumeDiffers marks a partial whose earlier bytes differ.
 var errResumeDiffers = errors.New("the partial copy in the archive differs")
 
 func writePartial(source, partial, sha string, size int64) error {
+	return writePartialProgress(source, partial, sha, size, nil, nil)
+}
+
+func writePartialProgress(source, partial, sha string, size int64, progress func(int64), reserve func(int64) error) error {
 	// The source is hashed before any byte reaches the archive, so bytes
 	// that no longer match are never written there, even briefly.
 	if err := sourceMatches(source, sha, size); err != nil {
@@ -962,10 +1843,23 @@ func writePartial(source, partial, sha string, size int64) error {
 		return err
 	}
 	if offset > size {
+		if reserve != nil {
+			return errResumeDiffers
+		}
 		os.Remove(partial)
 		offset = 0
 	}
-	out, err := openWithin(partial, os.O_RDWR|os.O_CREATE, 0644)
+	flags := os.O_RDWR | os.O_CREATE
+	if reserve != nil {
+		if offset == 0 {
+			if err := reserve(size); err != nil {
+				return err
+			}
+		} else {
+			flags = os.O_RDWR
+		}
+	}
+	out, err := openWithin(partial, flags, 0644)
 	if err != nil {
 		return err
 	}
@@ -973,7 +1867,7 @@ func writePartial(source, partial, sha string, size int64) error {
 	guarded := &stallFile{f: out}
 	buf := make([]byte, buffer)
 	h := sha256.New()
-	if offset > 0 {
+	if offset > 0 && reserve == nil {
 		n, err := io.CopyBuffer(h, io.LimitReader(guarded, offset), buf)
 		if err != nil {
 			return err
@@ -987,10 +1881,30 @@ func writePartial(source, partial, sha string, size int64) error {
 		return err
 	}
 	defer in.Close()
-	if _, err := in.Seek(offset, io.SeekStart); err != nil {
+	if offset > 0 && reserve != nil {
+		info, err := out.Stat()
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() || info.Size() != offset {
+			return errArchiveOccurrence
+		}
+		if err := verifyArchivePrefix(guarded, in, h, offset, buf); err != nil {
+			return err
+		}
+		progress(offset)
+		if err := reserve(size - offset); err != nil {
+			return err
+		}
+	} else if _, err := in.Seek(offset, io.SeekStart); err != nil {
 		return err
 	}
-	n, err := io.CopyBuffer(io.MultiWriter(guarded, h), io.LimitReader(in, size-offset), buf)
+	var dest io.Writer = io.MultiWriter(guarded, h)
+	if progress != nil {
+		progress(offset)
+		dest = io.MultiWriter(guarded, h, &progressCounter{done: offset, report: progress})
+	}
+	n, err := io.CopyBuffer(dest, io.LimitReader(writeBackSource(in), size-offset), buf)
 	if err != nil {
 		return err
 	}
@@ -1008,6 +1922,35 @@ func writePartial(source, partial, sha string, size int64) error {
 	}
 	if _, err := guarded.wait(func() (int, error) { return 0, out.Close() }); err != nil {
 		return err
+	}
+	if progress != nil {
+		progress(size)
+	}
+	return nil
+}
+
+// verifyArchivePrefix hashes only the staged bytes equal to the selected
+// source prefix. The source and stage are both positioned at the remainder.
+func verifyArchivePrefix(partial, source io.Reader, hash io.Writer, size int64, staged []byte) error {
+	local := make([]byte, len(staged))
+	for size > 0 {
+		n := min(size, int64(len(staged)))
+		if _, err := io.ReadFull(partial, staged[:n]); err != nil {
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				return errResumeDiffers
+			}
+			return err
+		}
+		if _, err := io.ReadFull(source, local[:n]); err != nil {
+			return err
+		}
+		if !bytes.Equal(staged[:n], local[:n]) {
+			return errResumeDiffers
+		}
+		if _, err := hash.Write(staged[:n]); err != nil {
+			return err
+		}
+		size -= n
 	}
 	return nil
 }
@@ -1068,4 +2011,41 @@ func (s Service) Keep(operation, final, digest string) {
 		app = s.App(operation)
 	}
 	KeepFor(final, sha, app)
+}
+
+// FillBounded is Fill taking only an entry whose provenance allow accepts,
+// and returning the provenance of the entry it filled from (DL-R54).
+func (Service) FillBounded(ctx context.Context, digest string, size int64, partial string, allow func([]provenance.Bound) bool, progress func(done, total int64)) (int64, bool, []provenance.Bound) {
+	sha, ok := digestHex(digest)
+	if !ok {
+		return 0, false, nil
+	}
+	ResumeWrites()
+	defer hold()()
+	return FillAllowed(ctx, Want{SHA256: sha, Bytes: size}, partial, allow, progress)
+}
+
+// FillResume is FillBounded keeping what it copied, for a download that
+// continues across the archive and its sources (download DL-R57).
+func (Service) FillResume(ctx context.Context, digest string, size int64, partial string, allow func([]provenance.Bound) bool, opening func([]provenance.Bound) error, progress func(done, total int64)) (int64, bool, []provenance.Bound) {
+	sha, ok := digestHex(digest)
+	if !ok {
+		return 0, false, nil
+	}
+	ResumeWrites()
+	defer hold()()
+	return FillResume(ctx, Want{SHA256: sha, Bytes: size}, partial, allow, opening, progress)
+}
+
+// KeepBounded is Keep writing bounds beside the copy (DL-R54).
+func (s Service) KeepBounded(operation, final, digest string, bounds []provenance.Bound) {
+	sha, ok := digestHex(digest)
+	if !ok {
+		return
+	}
+	app := ""
+	if s.App != nil {
+		app = s.App(operation)
+	}
+	KeepBoundedFor(final, sha, app, bounds)
 }

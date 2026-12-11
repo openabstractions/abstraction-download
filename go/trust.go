@@ -72,6 +72,21 @@ func (h HTTP) do(hreq *http.Request, reach Reach, supplied map[string]string) (*
 		credentialNames = append(credentialNames, hop.applied...)
 	}
 	c := *h.client()
+	// Every hop waits at its host's gate and holds one of its host's
+	// connection slots [DL-R48, DL-R49].
+	// A hop carrying the credential is held by that credential's 429, and
+	// any other hop as an anonymous request [DL-R53].
+	c.Transport = hostLimited{next: c.Transport, identity: func(req *http.Request) credentialIdentity {
+		if hop == nil {
+			return credentialIdentity{}
+		}
+		for _, name := range credentialNames {
+			if req.Header.Get(name) != "" {
+				return hop.identity
+			}
+		}
+		return credentialIdentity{}
+	}}
 	next := c.CheckRedirect
 	c.CheckRedirect = func(to *http.Request, via []*http.Request) error {
 		if err := reach.checkURL(to.URL); err != nil {

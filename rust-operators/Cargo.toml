@@ -1,0 +1,11 @@
+[package]
+name = "abstraction-download-operators-api"
+version = "0.0.0"
+edition = "2021"
+description = "Generated OpenAbstractions download operator Rust service protocol"
+[lib]
+path = "../rs/abstraction/download/operators/rec.rs"
+
+[dependencies]
+abstraction-frame = { path = "../../abstraction-identity/rust-frame" }
+abstraction-job-api = { path = "../../abstraction-job/rust" }

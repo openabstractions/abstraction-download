@@ -115,6 +115,13 @@ type Source struct {
 	// proven() ahead of the record's sources [DL-R28]. It has no JSON form, so
 	// no record, request or delegate can set it; ProvenFile reads only these.
 	proven bool
+	// inherited is the provenance of the file a proven source offers: the
+	// bounds the job that fetched it recorded [DL-R54]. It has no JSON form.
+	inherited []Bound
+	// index is one more than this source's place in the record's spec, set
+	// by the runner for the provenance it records; zero for any other
+	// source [DL-R54]. It has no JSON form.
+	index int
 
 	// Headers are what the caller intends to send, named one at a time.
 	//

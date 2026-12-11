@@ -1,6 +1,7 @@
 package archive
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -22,6 +23,11 @@ import (
 
 	"github.com/openabstractions/abstraction-identity/fileid"
 )
+
+// The Windows stall-retry fixture took 240 ms and the held-proof fixture
+// took 110 ms. Five seconds gives archive setup and disposal over 20 times
+// that measured wall time under scheduler load.
+const archiveProofWait = 5 * time.Second
 
 func TestArchiveCopyProbesOverflowWithoutWritingIt(t *testing.T) {
 	for _, extra := range []string{"", "x"} {
@@ -51,6 +57,558 @@ func TestArchiveCopyProbesOverflowWithoutWritingIt(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestWriteBackRepairsTruncatedMemberWhileHashMakesProgress(t *testing.T) {
+	for _, name := range []string{"fast", "slow"} {
+		t.Run(name, func(t *testing.T) {
+			folder := fixture(t)
+			body := bytes.Repeat([]byte("verified archive bytes"), 16)
+			truncated := body[:64]
+			want := wantOf(body)
+			entry := putEntry(t, folder, want.SHA256, truncated)
+			source := putNamed(t, t.TempDir(), "download.bin", body)
+
+			const limit = 360 * time.Millisecond
+			savedLimit, savedReader := stallLimit, archiveMemberHashReader
+			stallLimit = limit
+			reader := &archiveRepairFixtureReader{}
+			if name == "slow" {
+				// Each read takes a fraction of the limit. The full digest
+				// needs more than one limit even though reads make progress.
+				reader.delay = limit / 3
+			}
+			archiveMemberHashReader = func(r io.Reader) io.Reader {
+				reader.Reader = r
+				return reader
+			}
+			t.Cleanup(func() { stallLimit, archiveMemberHashReader = savedLimit, savedReader })
+
+			Keep(source, want.SHA256)
+			bad, err := badPath(folder, want.SHA256)
+			if err != nil {
+				t.Fatal(err)
+			}
+			installed, installedErr := os.ReadFile(entry)
+			quarantined, quarantineErr := os.ReadFile(bad)
+			queued := queueLen(t)
+			t.Logf("hash reads with progress=%d bytes=%d, installed=%d, quarantined=%d, queued=%d", reader.reads, reader.bytes, len(installed), len(quarantined), queued)
+			if installedErr != nil || !bytes.Equal(installed, body) {
+				t.Fatalf("write-back did not repair the truncated entry: original still present=%t, read error=%v", bytes.Equal(installed, truncated), installedErr)
+			}
+			if quarantineErr != nil || !bytes.Equal(quarantined, truncated) || queued != 0 {
+				t.Fatalf("write-back did not preserve the replaced bytes and finish its queue entry: error=%v, queued=%d", quarantineErr, queued)
+			}
+			if reader.bytes != len(truncated) {
+				t.Fatalf("write-back hashed %d of %d old bytes", reader.bytes, len(truncated))
+			}
+		})
+	}
+}
+
+type archiveRepairFixtureReader struct {
+	io.Reader
+	delay        time.Duration
+	chunk        int // bytes per read; 16 when unset
+	reads, bytes int
+}
+
+func (r *archiveRepairFixtureReader) Read(p []byte) (int, error) {
+	time.Sleep(r.delay)
+	chunk := r.chunk
+	if chunk == 0 {
+		chunk = 16
+	}
+	n, err := r.Reader.Read(p[:min(len(p), chunk)])
+	if n > 0 {
+		r.reads++
+		r.bytes += n
+	}
+	return n, err
+}
+
+type archiveRepairReadFunc func([]byte) (int, error)
+
+func (read archiveRepairReadFunc) Read(p []byte) (int, error) { return read(p) }
+
+func TestWriteBackRetainsAndRetriesTheQueueAfterAHashStall(t *testing.T) {
+	folder := fixture(t)
+	body := []byte("a verified archive write-back with a previous truncated member")
+	truncated := body[:32]
+	want := wantOf(body)
+	entry := putEntry(t, folder, want.SHA256, truncated)
+	source := putNamed(t, t.TempDir(), "download.bin", body)
+	savedLimit, savedReader := stallLimit, archiveMemberHashReader
+	stallLimit = 200 * time.Millisecond
+	t.Cleanup(func() { stallLimit, archiveMemberHashReader = savedLimit, savedReader })
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	var observed error
+	var held *os.File
+	archiveMemberHashReader = func(r io.Reader) io.Reader {
+		native := r.(*stallFile)
+		held = native.f
+		first := true
+		return archiveRepairReadFunc(func(p []byte) (int, error) {
+			if first {
+				first = false
+				return r.Read(p[:min(len(p), 16)])
+			}
+			n, err := native.wait(func() (int, error) { <-release; return 0, nil })
+			observed = err
+			return n, err
+		})
+	}
+	Keep(source, want.SHA256)
+	if !errors.Is(observed, errStalled) || queueLen(t) != 1 {
+		t.Fatalf("the per-read stall did not retain the queued repair: %v", observed)
+	}
+	assertArchiveEntryUnmoved(t, folder, want.SHA256, truncated)
+	// The timed-out native reader owns its abandoned I/O and closes the hold
+	// asynchronously. Observe that closure before the real retry.
+	var probe [1]byte
+	deadline := time.Now().Add(archiveProofWait)
+	for {
+		if _, err := held.ReadAt(probe[:], 0); errors.Is(err, os.ErrClosed) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the stalled hash kept its original file handle")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	archiveMemberHashReader = savedReader
+	ResumeWrites()
+	if got, err := os.ReadFile(entry); err != nil || !bytes.Equal(got, body) || queueLen(t) != 0 {
+		t.Fatalf("the resumed archive repair did not complete: %v", err)
+	}
+}
+
+func TestArchiveForegroundHashKeepsItsTotalLimit(t *testing.T) {
+	for _, owner := range []string{"fill", "storage refusal"} {
+		t.Run(owner, func(t *testing.T) {
+			folder := fixture(t)
+			body := bytes.Repeat([]byte("verified archive bytes"), 16)
+			old := body[:64]
+			want := wantOf(body)
+			entry := putEntry(t, folder, want.SHA256, old)
+			const limit = 360 * time.Millisecond
+			savedLimit, savedReader := stallLimit, archiveMemberHashReader
+			stallLimit = limit
+			t.Cleanup(func() { stallLimit, archiveMemberHashReader = savedLimit, savedReader })
+			// One byte a read keeps the member's end seconds past the limit, so
+			// a limit that fires late under load still stops a progressing read.
+			reader := &archiveRepairFixtureReader{delay: limit / 3, chunk: 1}
+			archiveMemberHashReader = func(r io.Reader) io.Reader { reader.Reader = r; return reader }
+			if owner == "fill" {
+				partial := putNamed(t, t.TempDir(), "partial", body[:4])
+				if n, ok := Fill(t.Context(), want, partial, nil); ok || n != 0 {
+					t.Fatalf("the foreground check did not fall through: %d bytes, filled=%v", n, ok)
+				}
+				if got, err := os.ReadFile(partial); err != nil || !bytes.Equal(got, body[:4]) {
+					t.Fatalf("the bounded check changed the job's partial: %v", err)
+				}
+			} else {
+				store := Store{}
+				ref, ok := store.Find("sha256:" + want.SHA256)
+				if !ok {
+					t.Fatal("the fixture member was not offered")
+				}
+				store.Refused(ref, errDiffers)
+				if _, ok := rejected.Load(entry); !ok {
+					t.Fatal("the bounded refusal did not reject the unverified entry")
+				}
+			}
+			waitForForegroundArchiveHash(t)
+			if reader.bytes == 0 || reader.bytes >= len(old) {
+				t.Fatalf("the foreground check did not stop during progressing reads: %d bytes", reader.bytes)
+			}
+			assertArchiveEntryUnmoved(t, folder, want.SHA256, old)
+		})
+	}
+}
+
+func TestArchiveFillReturnsOnCancellationDuringHeldHash(t *testing.T) {
+	folder := fixture(t)
+	body := []byte("a verified download and a pending archive read")
+	old := body[:16]
+	want := wantOf(body)
+	putEntry(t, folder, want.SHA256, old)
+	partial := putNamed(t, t.TempDir(), "partial", body[:4])
+	started, release := make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	saved := archiveMemberHashReader
+	t.Cleanup(func() {
+		unblock()
+		waitForForegroundArchiveHash(t)
+		archiveMemberHashReader = saved
+	})
+	archiveMemberHashReader = func(r io.Reader) io.Reader {
+		return archiveRepairReadFunc(func(p []byte) (int, error) {
+			close(started)
+			<-release
+			return r.Read(p)
+		})
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	type result struct {
+		n  int64
+		ok bool
+	}
+	done := make(chan result, 1)
+	go func() {
+		n, ok := Fill(ctx, want, partial, nil)
+		done <- result{n, ok}
+	}()
+	select {
+	case <-started:
+	case <-time.After(archiveProofWait):
+		t.Fatal("the foreground hash never reached its held read")
+	}
+	cancel()
+	// The entire Windows cancellation fixture took 20 ms. Give the cancelled
+	// caller 50 times that measured wall time while the read stays blocked.
+	const cancelledFillWait = time.Second
+	select {
+	case got := <-done:
+		if got.ok || got.n != 0 {
+			t.Fatalf("cancelled fill did not fall through: %+v", got)
+		}
+	case <-time.After(cancelledFillWait):
+		t.Fatal("Fill waited for the pending archive read after cancellation")
+	}
+	// The verifier still holds its single slot until the pending read ends.
+	if len(foregroundArchiveHash) != 1 {
+		t.Fatal("the unfinished foreground proof released its slot")
+	}
+	unblock()
+	waitForForegroundArchiveHash(t)
+	assertArchiveEntryUnmoved(t, folder, want.SHA256, old)
+	if got, err := os.ReadFile(partial); err != nil || !bytes.Equal(got, body[:4]) {
+		t.Fatalf("the cancelled check changed the job's partial: %v", err)
+	}
+}
+
+func TestForegroundArchiveProofKeepsItsSlotUntilThePendingReadIsDisposed(t *testing.T) {
+	folder := fixture(t)
+	body := []byte("a verified download and a stalled native read")
+	old := body[:16]
+	want := wantOf(body)
+	putEntry(t, folder, want.SHA256, old)
+
+	started := make(chan *os.File, 1)
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	savedLimit, savedReader := stallLimit, archiveMemberHashReader
+	stallLimit = 100 * time.Millisecond
+	t.Cleanup(func() {
+		unblock()
+		waitForForegroundArchiveHash(t)
+		stallLimit, archiveMemberHashReader = savedLimit, savedReader
+	})
+	first := true
+	archiveMemberHashReader = func(r io.Reader) io.Reader {
+		if !first {
+			return r
+		}
+		first = false
+		return archiveRepairReadFunc(func(p []byte) (int, error) {
+			started <- r.(*os.File)
+			<-release
+			return r.Read(p)
+		})
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), archiveProofWait)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := currentCorruptMember(ctx, folder, want.SHA256, "")
+		done <- err
+	}()
+	var held *os.File
+	select {
+	case held = <-started:
+	case <-ctx.Done():
+		t.Fatal("the proof did not start a held read")
+	}
+	select {
+	case err := <-done:
+		if !errors.Is(err, errStalled) {
+			t.Fatalf("the first proof returned %v, want the per-read stall", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("the first proof waited for the pending read")
+	}
+	if key, err := currentCorruptMember(ctx, folder, want.SHA256, ""); key != "" || !errors.Is(err, errSlow) {
+		t.Fatalf("a second proof entered before disposal: key=%q, err=%v", key, err)
+	}
+	unblock()
+	waitForForegroundArchiveHash(t)
+	var one [1]byte
+	if _, err := held.ReadAt(one[:], 0); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("the first proof released its slot with the file still held: %v", err)
+	}
+	if key, err := currentCorruptMember(ctx, folder, want.SHA256, ""); key == "" || err != nil {
+		t.Fatalf("a later proof could not verify the same member: key=%q, err=%v", key, err)
+	}
+	assertArchiveEntryUnmoved(t, folder, want.SHA256, old)
+}
+
+func waitForForegroundArchiveHash(t *testing.T) {
+	t.Helper()
+	select {
+	case foregroundArchiveHash <- struct{}{}:
+		<-foregroundArchiveHash
+	case <-time.After(archiveProofWait):
+		t.Fatal("the foreground archive proof did not release its slot")
+	}
+}
+
+func TestWriteBackRechecksRefusedSameSizeMember(t *testing.T) {
+	folder := fixture(t)
+	body := []byte("a reopened same-size member needs its own digest")
+	want := wantOf(body)
+	bad := sameSizeWrong(body, 3)
+	entry := putEntry(t, folder, want.SHA256, bad)
+	store := Store{}
+	ref, ok := store.Find("sha256:" + want.SHA256)
+	if !ok {
+		t.Fatal("the fixture member was not offered")
+	}
+	saved := archiveMemberHashReader
+	t.Cleanup(func() { archiveMemberHashReader = saved })
+	archiveMemberHashReader = func(io.Reader) io.Reader {
+		return archiveRepairReadFunc(func([]byte) (int, error) { return 0, errors.New("fixture unreadable member") })
+	}
+	store.Refused(ref, errDiffers)
+	assertArchiveEntryUnmoved(t, folder, want.SHA256, bad)
+	reader := &archiveRepairFixtureReader{}
+	archiveMemberHashReader = func(r io.Reader) io.Reader { reader.Reader = r; return reader }
+	Keep(putNamed(t, t.TempDir(), "download.bin", body), want.SHA256)
+	if got, err := os.ReadFile(entry); err != nil || !bytes.Equal(got, body) || reader.bytes != len(bad) || queueLen(t) != 0 {
+		t.Fatalf("write-back did not repair the refused member after a full read: %v, %d bytes", err, reader.bytes)
+	}
+	quarantine, _ := badPath(folder, want.SHA256)
+	if got, err := os.ReadFile(quarantine); err != nil || !bytes.Equal(got, bad) {
+		t.Fatalf("the measured bad bytes did not reach quarantine: %v", err)
+	}
+}
+
+func TestWriteBackLeavesAnArchiveMemberThatChangesSizeDuringHashing(t *testing.T) {
+	for _, grows := range []bool{false, true} {
+		t.Run(strconv.FormatBool(grows), func(t *testing.T) {
+			folder := fixture(t)
+			body := bytes.Repeat([]byte("verified archive bytes"), 16)
+			old := body[:64]
+			changed := old[:32]
+			if grows {
+				changed = bytes.Repeat([]byte("changed member"), 16)
+			}
+			want := wantOf(body)
+			entry := putEntry(t, folder, want.SHA256, old)
+			saved := archiveMemberHashReader
+			t.Cleanup(func() { archiveMemberHashReader = saved })
+			reader := &archiveRepairFixtureReader{}
+			archiveMemberHashReader = func(r io.Reader) io.Reader {
+				if err := os.WriteFile(entry, changed, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				reader.Reader = r
+				return reader
+			}
+			Keep(putNamed(t, t.TempDir(), "download.bin", body), want.SHA256)
+			assertArchiveEntryUnmoved(t, folder, want.SHA256, changed)
+			if reader.bytes != min(len(old)+1, len(changed)) || queueLen(t) != 1 {
+				t.Fatalf("write-back did not bound the observation and retain the queue: read=%d", reader.bytes)
+			}
+		})
+	}
+}
+
+func TestWriteBackPreservesTheMemberWhenRetirementCustodyChanges(t *testing.T) {
+	for _, scenario := range []string{"replacement", "keep", "folder"} {
+		t.Run(scenario, func(t *testing.T) {
+			folder := fixture(t)
+			body := []byte("a verified replacement for a truncated member")
+			old := body[:12]
+			want := wantOf(body)
+			entry := putEntry(t, folder, want.SHA256, old)
+			source := putNamed(t, t.TempDir(), "download.bin", body)
+			moved := entry + ".previous"
+			saved := beforeQuarantine
+			t.Cleanup(func() { beforeQuarantine = saved })
+			var attempted bool
+			beforeQuarantine = func() {
+				attempted = true
+				var err error
+				switch scenario {
+				case "replacement":
+					if err = os.Rename(entry, moved); err == nil {
+						err = os.WriteFile(entry, body, 0o600)
+					}
+				case "keep":
+					err = SetKeep(t.Context(), false)
+				case "folder":
+					err = SetFolder(t.Context(), t.TempDir())
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			err := writeEntry(source, folder, want.SHA256, want.Bytes)
+			if !attempted || scenario != "replacement" && !errors.Is(err, errStopped) || scenario == "replacement" && err != nil {
+				t.Fatalf("write-back retirement did not preserve the current setting or occurrence: %v", err)
+			}
+			if scenario == "replacement" {
+				assertArchiveEntryUnmoved(t, folder, want.SHA256, body)
+				if got, err := os.ReadFile(moved); err != nil || !bytes.Equal(got, old) {
+					t.Fatalf("the displaced member changed: %v", err)
+				}
+			} else {
+				assertArchiveEntryUnmoved(t, folder, want.SHA256, old)
+			}
+		})
+	}
+}
+
+func assertArchiveEntryUnmoved(t *testing.T, folder, sha string, want []byte) {
+	t.Helper()
+	entry := mustEntry(t, folder, sha)
+	if got, err := os.ReadFile(entry); err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("the archive member changed or moved: %v", err)
+	}
+	bad, _ := badPath(folder, sha)
+	for _, path := range []string{bad, entry + ".partial"} {
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("an unfinished observation produced %s: %v", filepath.Base(path), err)
+		}
+	}
+}
+
+// The Windows child restart finished in 70 ms. Ten seconds for startup and
+// fifteen for the parent and child watchdogs each give over 140 times that
+// measured wall time. The child watchdog still bounds the orphan case.
+const (
+	archiveRepairChildStartWait = 10 * time.Second
+	archiveRepairChildStopWait  = 15 * time.Second
+)
+
+func TestWriteBackRestartsAfterAnOwnedWorkerStopsDuringHashing(t *testing.T) {
+	folder := fixture(t)
+	state, err := stateDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// An unavailable fixture archive keeps the verified source in the queue.
+	if err := os.Remove(folder); err != nil {
+		t.Fatal(err)
+	}
+	body := []byte("verified content to write after restarting the archive worker")
+	truncated := body[:32]
+	want := wantOf(body)
+	Keep(putNamed(t, t.TempDir(), "download.bin", body), want.SHA256)
+	if queueLen(t) != 1 {
+		t.Fatal("the fixture did not queue its write-back")
+	}
+	entry := putEntry(t, folder, want.SHA256, truncated)
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), archiveRepairChildStopWait)
+	defer cancel()
+	child := exec.CommandContext(ctx, exe, "-test.run=^TestArchiveWriteBackFixtureChild$")
+	child.Env = append(os.Environ(), "OA_TEST_ARCHIVE_REPAIR_STATE="+state)
+	out, err := child.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var diagnostic bytes.Buffer
+	child.Stderr = &diagnostic
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	joined := false
+	defer func() {
+		if !joined {
+			_ = child.Process.Kill()
+			_ = child.Wait()
+		}
+	}()
+	signal := make(chan string, 1)
+	go func() {
+		scanner := bufio.NewScanner(out)
+		scanner.Scan()
+		signal <- scanner.Text()
+	}()
+	select {
+	case line := <-signal:
+		if line != "archive worker reached its second hash read" {
+			t.Fatalf("child did not reach the held hash: %q", line)
+		}
+	case <-ctx.Done():
+		t.Fatal("waiting for the archive worker's held hash", ctx.Err())
+	}
+	if err := child.Process.Kill(); err != nil {
+		t.Fatalf("stop the owned archive fixture child %d: %v", child.Process.Pid, err)
+	}
+	err = child.Wait()
+	joined = true
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) {
+		t.Fatalf("join the stopped archive fixture child: %v, %s", err, diagnostic.String())
+	}
+	assertArchiveEntryUnmoved(t, folder, want.SHA256, truncated)
+	if queueLen(t) != 1 {
+		t.Fatal("interrupted hash lost its queued repair")
+	}
+	saved := archiveMemberHashReader
+	t.Cleanup(func() { archiveMemberHashReader = saved })
+	reader := &archiveRepairFixtureReader{}
+	archiveMemberHashReader = func(r io.Reader) io.Reader { reader.Reader = r; return reader }
+	ResumeWrites()
+	if got, err := os.ReadFile(entry); err != nil || !bytes.Equal(got, body) || reader.bytes != len(truncated) || queueLen(t) != 0 {
+		t.Fatalf("the restarted worker did not repair from a full read: %v, %d bytes", err, reader.bytes)
+	}
+	bad, _ := badPath(folder, want.SHA256)
+	if got, err := os.ReadFile(bad); err != nil || !bytes.Equal(got, truncated) {
+		t.Fatalf("the restarted worker did not preserve the damaged bytes: %v", err)
+	}
+}
+
+func TestArchiveWriteBackFixtureChild(t *testing.T) {
+	state := os.Getenv("OA_TEST_ARCHIVE_REPAIR_STATE")
+	if state == "" {
+		t.Skip("owned archive repair child only")
+	}
+	UseState(state)
+	if Folder() == "" {
+		t.Fatal("child lost the fixture archive setting")
+	}
+	reached := make(chan struct{})
+	archiveMemberHashReader = func(r io.Reader) io.Reader {
+		first := true
+		return archiveRepairReadFunc(func(p []byte) (int, error) {
+			if first {
+				first = false
+				return r.Read(p[:min(len(p), 16)])
+			}
+			close(reached)
+			<-t.Context().Done()
+			return 0, t.Context().Err()
+		})
+	}
+	ResumeWrites()
+	select {
+	case <-reached:
+		fmt.Println("archive worker reached its second hash read")
+	case <-time.After(archiveRepairChildStartWait):
+		t.Fatal("the archive worker did not start its held read")
+	}
+	<-time.After(archiveRepairChildStopWait)
+	t.Fatal("the fixture parent did not stop the archive worker")
 }
 
 // fixture gives the test its own state folder and an archive folder, and
@@ -1171,7 +1729,7 @@ func TestFreeSpaceReserveSkipsACopy(t *testing.T) {
 	}
 }
 
-// OA's content-name entry whose bytes or size differ moves to
+// OA's content-name entry whose digest differs moves to
 // sha256\.bad\<hash> with one log line, and the download goes on to its
 // sources.
 func TestMismatchedEntryIsRenamedToBad(t *testing.T) {
@@ -1216,6 +1774,75 @@ func TestMismatchedEntryIsRenamedToBad(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMatchingEntrySurvivesWrongDeclaredSize(t *testing.T) {
+	folder := fixture(t)
+	body := []byte("the name contains this file's real digest")
+	want := wantOf(body)
+	entry := putEntry(t, folder, want.SHA256, body)
+	wrongSize := want
+	wrongSize.Bytes++
+	partial := putNamed(t, t.TempDir(), "partial", body[:4])
+	if n, ok := Fill(t.Context(), wrongSize, partial, nil); ok || n != 0 {
+		t.Fatalf("the archive kept the wrong-size request instead of falling through: %d bytes, filled=%v", n, ok)
+	}
+	if got, err := os.ReadFile(partial); err != nil || !bytes.Equal(got, body[:4]) {
+		t.Fatalf("the wrongly sized request changed the partial: %v", err)
+	}
+	if got, err := os.ReadFile(entry); err != nil || !bytes.Equal(got, body) {
+		t.Fatalf("the entry no longer holds its content: %v", err)
+	}
+	bad, _ := badPath(folder, want.SHA256)
+	if _, err := os.Stat(bad); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the correctly named entry reached quarantine: %v", err)
+	}
+	if n, ok := Fill(t.Context(), want, partial, nil); !ok || n != int64(len(body)) {
+		t.Fatalf("the correctly sized request received %d bytes, filled=%v", n, ok)
+	}
+	if got, err := os.ReadFile(partial); err != nil || !bytes.Equal(got, body) {
+		t.Fatalf("the continued copy did not match the entry: %v", err)
+	}
+}
+
+func TestWrongSizeArchiveMemberLeavesTheLastCopyForAnIndexedSource(t *testing.T) {
+	folder := fixture(t)
+	body := []byte("the archive index already names a complete matching copy")
+	want := wantOf(body)
+	putNamed(t, folder, "models/sha256-"+want.SHA256, body)
+	look(t)
+	putEntry(t, folder, want.SHA256, body[:16])
+	for copiesLeft(want.SHA256) > 1 {
+		countCopy(want.SHA256)
+	}
+	partial := filepath.Join(t.TempDir(), "partial")
+	if n, ok := Fill(t.Context(), want, partial, nil); !ok || n != int64(len(body)) {
+		t.Fatalf("the wrong-size managed entry displaced the indexed source: %d bytes, filled=%v", n, ok)
+	}
+	if got, err := os.ReadFile(partial); err != nil || !bytes.Equal(got, body) {
+		t.Fatalf("the indexed source did not supply the exact copy: %v", err)
+	}
+}
+
+type archiveShortEntry struct {
+	*io.SectionReader
+	io.Closer
+}
+
+func TestArchiveCopyEarlyEOFCannotAuthorizeQuarantine(t *testing.T) {
+	folder := fixture(t)
+	body := []byte("an archive copy must finish its observed member before it retires")
+	want := wantOf(body)
+	putEntry(t, folder, want.SHA256, body)
+	saved := archiveRead
+	t.Cleanup(func() { archiveRead = saved })
+	archiveRead = func(held *restoreFile) entryFile {
+		return &archiveShortEntry{io.NewSectionReader(held, 0, int64(len(body)-1)), held}
+	}
+	if n, ok := Fill(t.Context(), want, filepath.Join(t.TempDir(), "partial"), nil); ok || n != 0 {
+		t.Fatalf("an early EOF was accepted: %d bytes, filled=%v", n, ok)
+	}
+	assertArchiveEntryUnmoved(t, folder, want.SHA256, body)
 }
 
 func TestQuarantinePreservesReplacementAfterMismatch(t *testing.T) {

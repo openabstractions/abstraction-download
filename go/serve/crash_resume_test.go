@@ -18,8 +18,10 @@ import (
 
 	download "github.com/openabstractions/abstraction-download/go"
 	request "github.com/openabstractions/abstraction-download/go/abstraction/download/request"
+	job "github.com/openabstractions/abstraction-job/go"
 	api "github.com/openabstractions/abstraction-job/go/abstraction/job/acceptance"
 	"github.com/openabstractions/abstraction-job/go/acceptanceprovider"
+	watch "github.com/openabstractions/abstraction-watch/go"
 )
 
 // rangeSource serves one artifact with Range support and logs every GET's Range
@@ -30,11 +32,13 @@ type rangeSource struct {
 	release chan struct{}
 	mu      sync.Mutex
 	ranges  []string
+	opened  []time.Time
 }
 
 func (s *rangeSource) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	s.ranges = append(s.ranges, r.Header.Get("Range"))
+	s.opened = append(s.opened, time.Now())
 	first := len(s.ranges) == 1
 	s.mu.Unlock()
 	if first && s.hold > 0 {
@@ -56,6 +60,15 @@ func (s *rangeSource) log() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return append([]string(nil), s.ranges...)
+}
+
+func (s *rangeSource) resumedAt() time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.opened) < 2 {
+		return time.Time{}
+	}
+	return s.opened[1]
 }
 
 func fastRunner(r *download.Runner) {
@@ -95,6 +108,17 @@ func observe(t *testing.T, p *acceptanceprovider.Provider, id api.RequestIdentit
 	return v.Snapshot
 }
 
+// testWait bounds a wait for an event the test caused by the test's
+// remaining lifetime, less a second so the test reports what it waited on.
+// A fixed bound fails a correct service under parallel load.
+func testWait(t *testing.T) time.Duration {
+	t.Helper()
+	if deadline, ok := t.Deadline(); ok {
+		return time.Until(deadline) - time.Second
+	}
+	return time.Hour
+}
+
 func waitFor(t *testing.T, what string, deadline time.Duration, check func() bool) {
 	t.Helper()
 	end := time.Now().Add(deadline)
@@ -103,6 +127,26 @@ func waitFor(t *testing.T, what string, deadline time.Duration, check func() boo
 			t.Fatalf("timed out waiting for %s", what)
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func waitForCrashRecord(t *testing.T, ctx context.Context, store *job.FileStore, changes *job.StoreChanges, id, what string, childExited <-chan struct{}, ready func(*job.Record) bool) *job.Record {
+	t.Helper()
+	for {
+		record, err := store.Load(id)
+		if err != nil {
+			t.Fatalf("read %s: %v", what, err)
+		}
+		if ready(record) {
+			return record
+		}
+		select {
+		case <-changes.Changes():
+		case <-childExited:
+			t.Fatalf("owned child exited before %s", what)
+		case <-ctx.Done():
+			t.Fatalf("wait for %s: %v", what, ctx.Err())
+		}
 	}
 }
 
@@ -212,24 +256,61 @@ func TestHTTPExecutionResumesAfterCrash(t *testing.T) {
 				t.Fatal(err)
 			}
 			id, operation := submitDownload(t, p, "crash", 0, body, true, server.URL+"/artifact")
+			store, err := job.NewFileStore(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			changes := store.WatchChanges()
+			defer changes.Close()
+			if watch.DirsDeclared() == watch.Native && changes.Mechanism() != watch.Native {
+				t.Fatalf("checkpoint watcher could not arm native directory events: %s", changes.Mechanism())
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), testWait(t))
+			defer cancel()
 
 			exe, err := os.Executable()
 			if err != nil {
 				t.Fatal(err)
 			}
-			child := exec.Command(exe, "-test.run=^TestHTTPExecutionCrashChild$")
+			child := exec.CommandContext(ctx, exe, "-test.run=^TestHTTPExecutionCrashChild$")
 			child.Env = append(os.Environ(), "OA_SERVE_CRASH_ROOT="+root)
+			child.Stdout, child.Stderr = os.Stdout, os.Stderr
 			if err := child.Start(); err != nil {
 				t.Fatal(err)
 			}
-			waitFor(t, "durable checkpoint in the child", 20*time.Second, func() bool {
-				return observe(t, p, id).Progress.Done >= hold
+			exited := make(chan struct{})
+			var exitErr error
+			go func() {
+				exitErr = child.Wait()
+				close(exited)
+			}()
+			t.Cleanup(func() {
+				cancel()
+				<-exited
+			})
+			waitForCrashRecord(t, ctx, store, changes, operation, "the child's durable checkpoint", exited, func(record *job.Record) bool {
+				checkpoint, err := download.CheckpointOf(record)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return checkpoint.VerifiedPrefix == hold && record.Lease.Owner != ""
 			})
 			if err := child.Process.Kill(); err != nil {
 				t.Fatal(err)
 			}
-			child.Wait()
-			t.Logf("progress at kill: %+v", observe(t, p, id).Progress)
+			<-exited
+			if _, failed := exitErr.(*exec.ExitError); !failed {
+				t.Fatalf("owned child should have exited after forced stop: %v", exitErr)
+			}
+			stopped, err := store.Load(operation)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkpoint, err := download.CheckpointOf(stopped)
+			if err != nil || checkpoint.VerifiedPrefix != hold || stopped.Lease.Owner == "" {
+				t.Fatalf("checkpoint or lease missing after stopping pid %d: %+v, %+v, %v", child.Process.Pid, checkpoint, stopped.Lease, err)
+			}
+			t.Logf("stopped pid %d at verified prefix %d with lease expiry %s", child.Process.Pid, checkpoint.VerifiedPrefix, stopped.Lease.ExpiresAt.Time)
 			partial := filepath.Join(root, "work", operation)
 			if c.damage != nil {
 				if _, err := os.Stat(partial); err != nil {
@@ -247,18 +328,42 @@ func TestHTTPExecutionResumesAfterCrash(t *testing.T) {
 
 			configureRunner = fastRunner
 			t.Cleanup(func() { configureRunner = func(*download.Runner) {} })
-			execute(t, p)
-			waitFor(t, "completion after restart", 60*time.Second, func() bool {
-				s := observe(t, p, id)
-				if s.State.String() == "failed" || s.State.String() == "cancelled" {
-					t.Fatalf("operation ended %s: %+v", s.State, s.Failure)
-				}
-				return s.State.String() == "complete"
+			recovered, err := acceptanceprovider.OpenWithExecutor(root, "crash-owner", HTTPExecution{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			execute(t, recovered)
+			terminal := waitForCrashRecord(t, ctx, store, changes, operation, "the restarted service's terminal record", nil, func(record *job.Record) bool {
+				return record.State.Terminal()
 			})
-			got := readAll(t, p, id)
+			s := observe(t, recovered, id)
+			if s.State.String() != "complete" {
+				t.Fatalf("operation ended %s: %+v", s.State, s.Failure)
+			}
+			if resumed := source.resumedAt(); resumed.Before(stopped.Lease.ExpiresAt.Time) {
+				t.Fatalf("resumed at %s before the crashed holder's lease expiry %s", resumed, stopped.Lease.ExpiresAt.Time)
+			}
+			if terminal.Lease.Epoch <= stopped.Lease.Epoch {
+				t.Fatalf("recovery didn't advance the old lease epoch %d: %+v", stopped.Lease.Epoch, terminal.Lease)
+			}
+			got := readAll(t, recovered, id)
 			if !bytes.Equal(got, body) || sha256.Sum256(got) != sha256.Sum256(body) {
 				t.Fatalf("result differs: %d bytes", len(got))
 			}
+			// Run a second real adoption pass on this same store after the
+			// completed receipt. It must leave the record and source untouched.
+			sweep := download.NewRunner(store, "after-recovery")
+			if adopted, err := sweep.Adopt(ctx); err != nil || adopted != 0 {
+				t.Fatalf("second adoption pass returned %d, %v", adopted, err)
+			}
+			after, err := store.Load(operation)
+			if err != nil || after.State != terminal.State || after.Lease.Epoch != terminal.Lease.Epoch {
+				t.Fatalf("second adoption pass changed completed record: %+v, %v", after, err)
+			}
+			if watch.DirsDeclared() == watch.Native && changes.Mechanism() != watch.Native {
+				t.Fatalf("checkpoint watcher lost native directory events: %s", changes.Mechanism())
+			}
+			t.Logf("checkpoint notifications via %s; second adoption pass found no work", changes.Mechanism())
 			c.ranges(t, source.log())
 		})
 	}
@@ -281,7 +386,7 @@ func TestHTTPExecutionReportsProgressTotal(t *testing.T) {
 			t.Cleanup(func() { configureRunner = func(*download.Runner) {} })
 			id, _ := submitDownload(t, p, "progress", 0, body, declare, server.URL+"/artifact")
 			execute(t, p)
-			waitFor(t, "running progress", 20*time.Second, func() bool {
+			waitFor(t, "running progress", testWait(t), func() bool {
 				s := observe(t, p, id)
 				return s.Progress.Done > 0 && s.Progress.Total > 0
 			})
@@ -289,7 +394,7 @@ func TestHTTPExecutionReportsProgressTotal(t *testing.T) {
 				t.Fatalf("running snapshot: %+v", s)
 			}
 			close(source.release)
-			waitFor(t, "completion", 30*time.Second, func() bool { return observe(t, p, id).State.String() == "complete" })
+			waitFor(t, "completion", testWait(t), func() bool { return observe(t, p, id).State.String() == "complete" })
 			if s := observe(t, p, id); s.Progress.Total != int64(len(body)) || s.Progress.Done != int64(len(body)) {
 				t.Fatalf("complete snapshot: %+v", s)
 			}
@@ -311,7 +416,7 @@ func TestHTTPExecutionLostResultPermitsNextAttempt(t *testing.T) {
 	}
 	id, operation := submitDownload(t, p, "lost", 0, body, true, server.URL+"/artifact")
 	execute(t, p)
-	waitFor(t, "completion", 30*time.Second, func() bool { return observe(t, p, id).State.String() == "complete" })
+	waitFor(t, "completion", testWait(t), func() bool { return observe(t, p, id).State.String() == "complete" })
 	if !bytes.Equal(readAll(t, p, id), body) {
 		t.Fatal("first result differs")
 	}
@@ -342,7 +447,7 @@ func TestHTTPExecutionLostResultPermitsNextAttempt(t *testing.T) {
 	if second == operation {
 		t.Fatal("retry reused the lost operation")
 	}
-	waitFor(t, "retry completion", 30*time.Second, func() bool { return observe(t, p, retry).State.String() == "complete" })
+	waitFor(t, "retry completion", testWait(t), func() bool { return observe(t, p, retry).State.String() == "complete" })
 	if !bytes.Equal(readAll(t, p, retry), body) {
 		t.Fatal("retry result differs")
 	}

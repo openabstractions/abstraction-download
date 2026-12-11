@@ -73,13 +73,15 @@ func (Store) Refused(r storage.Ref, cause error) {
 	}
 	if content, err := entryPath(folder, sha); err == nil && path == content {
 		ctx := context.Background()
-		key, err := currentCorruptMember(ctx, folder, sha, -1)
+		checkCtx, cancel := context.WithTimeout(ctx, stallLimit)
+		defer cancel()
+		key, err := currentCorruptMember(checkCtx, folder, sha, "")
 		if err != nil {
 			reject(path, errors.Join(cause, err))
 			return
 		}
 		if key != "" {
-			quarantine(ctx, folder, sha, key, cause)
+			_ = quarantine(ctx, folder, sha, key, cause, nil)
 		}
 		return
 	}

@@ -30,10 +30,7 @@ one example that runs. That page cites rules by their ids and defines none.
 
 The conventions every OA contract carries are stated once in [CONVENTIONS.md](https://github.com/openabstractions/abstractions/blob/main/idl/CONVENTIONS.md); a rule here that applies one cites its `CONV-` id.
 
-The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD",
-"SHOULD NOT", "RECOMMENDED", "MAY" and "OPTIONAL" in this page are to be
-interpreted as described in RFC 2119 and RFC 8174, when, and only when, they
-appear in all capitals, as shown here.
+Key words follow idl/CONVENTIONS.md.
 
 A rule id such as `DL-R1` is declared once, in bold brackets before its
 title, at the head of the rule it names. A conformance scenario in
@@ -47,7 +44,7 @@ tested, linked from here and linking back.
 
 | letter | topic |
 |---|---|
-| R | runner: submission and dispatch, resuming and proving bytes, destinations and the store, intent |
+| R | runner: submission and dispatch, resuming and proving bytes, destinations and the store, scheduling, intent |
 | V | version: the validator a resumed request sends |
 | K | credential: admitting, applying and delegating a named credential |
 | N | network cost: the `unmetered` constraint |
@@ -162,7 +159,15 @@ missing.
 **[DL-R2] The unproven tail is discarded and the hash rebuilt.** The runner
 MUST discard the bytes past the resume point and MUST rebuild the hash over
 the prefix it keeps. The cost is a sequential read of what is already on
-disk, at disk speed, in place of re-downloading it at network speed.
+disk, at disk speed, in place of re-downloading it at network speed. A single
+stream this process stopped, such as one paused or preempted (DL-R46), keeps
+its rolling SHA-256 over exactly the prefix it checkpointed, in the
+process's memory. Its resume continues that hash in place of reading the
+prefix again when the checkpoint names the same prefix under the same
+validators and the partial has the size and modification time the stream
+left it with. A restarted process keeps no state and reads the prefix again,
+so DL-R40 still proves bytes a crash left. Go only;
+`go/hashstate_test.go`.
 
 **[DL-R3] The file is the floor.** The runner MUST NOT delete a partial to
 make a record true. A file shorter than its checkpoint claims is kept and
@@ -310,21 +315,74 @@ checkpoint intact, so an ordinary in-process run can finish it.
 **[DL-R28] Bytes the store already proved are not fetched again.** Before it
 opens any source the record names, the runner MUST look in its store for a
 finished record with the same digest whose file is still there at the size
-it proved, and MUST copy from that file first. A digest is an identity, so
-whose destination that file was does not matter: a caller's earlier one, or
+it proved, and whose bytes the job may take as DL-R54 allows, and MUST copy
+from that file first. Whose destination that file was does not matter: a caller's earlier one, or
 a delegate's own `files/`, which the submitter cannot see and the record
 cannot name. See [`already-here`](testdata/scenarios/already-here.txt).
+
+For DL-R28, a previous delivery is a candidate. The runner copies or reflinks
+it into `<partial>.<job id>.<epoch>.reuse` beside its partial, then checks the
+held stage's complete digest and any declared size. The stage inherits the
+Windows access list of its folder. A refused candidate leaves the existing
+partial and checkpoint for the next source.
+
+The runner delivers from the stage itself. If delivery needs a copy on
+another volume, the runner keeps the lease while it makes and verifies that
+copy. It renews immediately before each rename and checks that the name
+still refers to its verified regular file with one link. A refused renewal,
+pause or cancellation prevents the rename. After a successful rename, the
+runner records `transferred` with the same epoch. Only after that succeeds
+can it remove the same partial in its reserved `work/<id>` location. A
+partial beside a library caller's destination stays in place. A renewal
+cannot prevent a late rename from replacing a newer destination file.
+
+The runner removes its own stage only while the name still refers to the
+same single-link regular file. Only the current lease holder may clean
+stages from earlier epochs. It checks each name and identity under the held
+store root and removes at most 16 per pass, directly in reserved `work`
+for the job whose partial is `work/<id>`. A matching job id, a link, a
+changed identity or an unreadable entry leaves the file in place. Older
+stages elsewhere stay and are named in the run log.
+
+A file source carrying `store` is a reuse hint. An old `store: job` source
+is skipped because the runner discovers job copies using DL-R54. Other store
+hints use the same staged proof and never supply a range. A file source without
+`store` remains an ordinary source. The recorded positions still identify the
+sources in provenance, including when a hint is skipped.
+
+Before opening a provider, the runtime checks an explicit jobs root that
+runs downloads. It checks the root, `acceptance` and all folders and regular
+files in it, `jobs`, `work` and `results` for writers other than this account
+and platform administrators. It checks inherited access to ordinary children.
+Existing folders and files keep their permissions. Missing folders are created
+private. Missing folders above the root are created one at a time beneath held
+parents, with the access the platform gives new folders, and keep it. On
+Linux each folder that receives a new folder, the root's parent included,
+must pass identity's `CheckHeldParent` (ID-D4). A folder another account
+can rename entries in refuses this configuration, and the refusal names
+that folder. An unavailable check refuses this configuration, including on
+macOS. The managed default root keeps its existing STO-L9 setup.
+
+For migrated work, the provider rereads the checked migration origin from
+the operation's journal before the runner writes the sink and again before
+each final rename. The runner checks both sink folders from the root down
+using the same access rule. Refused folders or unavailable origin evidence
+leave the work *not now* (DL-E5), with the partial, destination and job
+record kept. Other work continues. On macOS, the migrated folder check
+stays unavailable. An executor host without the journal lookup can still
+run managed work in its assigned `work/<id>` and `results/<id>` sinks.
 
 **[DL-R44] The download archive is checked before the sources.** A service
 runner configured with the person's download archive, a folder the person
 names in the Panel and often a NAS share, MUST look there before it opens
 any source of a job whose digest is a SHA-256 and that has proven no byte.
 Any app whose download job the service admits gets this, with no further
-right. The runner looks for the file under its content name `sha256/<hex>`,
-then under the names a stored listing of the folder records by SHA-256, by
-the hex in the name and by the job's size. With no candidate, a folder that
-answers and a listing older than ten minutes, it lists the folder again
-first, within the walk's bounds of 30 seconds and 50,000 entries. It copies
+right, as DL-R54 allows. The runner looks for the file under its content
+name `sha256/<hex>`, then under the names a stored listing of the folder
+records by SHA-256, by the hex in the name and by the job's size. With no
+candidate, a folder that answers and a listing older than ten minutes, it
+lists the folder again first, within the walk's bounds of 30 seconds and
+50,000 entries. It copies
 a candidate into the job's own partial file, hashing every byte, and the
 app sees the bytes only after the SHA-256 of the whole copy equals the
 digest. A content-name entry whose bytes or size differ is renamed to
@@ -336,8 +394,10 @@ deadline, and is not asked again for a minute.
 
 After the sources deliver and verify a file of 50 MB or more, the runner
 queues it, and a background copy in the runtime writes it to
-`sha256/<hex>.partial` and renames it to `sha256/<hex>`. It skips the copy
-with one log line when the archive volume's free space after it would fall
+`sha256/<hex>.partial` and renames it to `sha256/<hex>`. When the writer
+cannot read the folder setting, it keeps the queue and partial copy in place
+and publishes nothing. It skips the copy with one log line when the archive
+volume's free space after it would fall
 below the smaller of 10% of the volume and 50 GB, when the person turned
 Keep a copy of new downloads here off, or when the listing records that
 SHA-256 under another name. Every archive path is built from the person's
@@ -347,6 +407,26 @@ runtime opens the share with the person's own logon. The local queue keeps
 at most 32 GB, the archive has no per-app quota, and the runtime never
 evicts from it. The runtime counts the bytes it wrote for each app in its
 own state. The archive is never served in place, and it never fails a job.
+A copy that stops part way keeps its bytes as the job's proven prefix, a job
+whose proven bytes are one prefix continues from the archive at its end, and
+OA's own job tries the archive after its sources when the archive is
+measured clearly slower (DL-R56, DL-R57).
+
+For DL-R44, §5 of the 2026-11-30 proofs-and-sources ruling (`decisions/RULING-2026-11-30-proofs-and-sources.md`) supersedes
+the older size-only quarantine criterion. The declared size determines whether
+a managed entry fits the request. Moving a managed entry to `.bad` requires a
+complete SHA-256 that differs from its content name and a matching held file
+occurrence. An entry with the right digest stays available when a request gives
+the wrong size.
+Read-side verification keeps its bounded total wait. A refusal may leave the
+entry rejected in the current process. The refusal schedules neither an archive
+scan nor write-back. Background repair runs only for an already queued verified
+copy. Write-back verification bounds each idle read and reads at most the initial
+held size plus one byte.
+It rechecks the archive folder and Keep setting while holding the same
+occurrence immediately before moving it. Growth, early EOF, a stall, a change
+of occurrence, or loss of that setting leaves the entry in place. Interrupted
+hashing restarts from the beginning on a later write-back attempt.
 
 Architect ruling of 2026-11-11, as given:
 
@@ -393,6 +473,11 @@ Architect ruling of 2026-11-11, as given:
 >    - temporary-then-rename on both sides;
 >    - the fallback when the NAS is unreachable or an entry mismatches.
 
+Amended by DL-R54 (2026-11-23).
+
+A confirmed model member is kept at any size, and its job checks the archive
+first (DL-R61).
+
 **[DL-R45] A managed download is refused only at the disk's floor.** The
 runtime's managed download keeps a floor of free space on the volume that
 holds its work: the smaller of 1 GiB and 2% of the volume. A download of
@@ -409,6 +494,531 @@ volume, never refuses: a download of 64 MiB or more that would leave less
 than it writes one log line saying the disk is nearly full. The NAS
 archive's reserve in DL-R44 is separate.
 
+## Scheduling
+
+These rules are the 0.9.0 downloads track's stage D1
+(`decisions/RULINGS-2026-11-22-0.9.0-packages-downloads-jobs.md` §3). They
+are service behaviour. `request.thrift`'s `Request` gains no member.
+
+**[DL-R46] A download's class orders its start.** A record MAY carry
+`extensions["abstraction.download/schedule@1"]` (`schedule_extensions`), a
+JSON object whose optional `class` is `interactive` (a person or an app is
+waiting), `normal` or `background` (prefetch, predictive residency,
+updates) (`schedule_classes`). An absent key, an absent class and a class
+the list does not name MUST read as `normal`. A writer of the record sets it
+at submission. The runtime MAY set a class for work it already accepted: the
+Panel's "Download now" raises a job to `interactive` for the person
+(DL-O3), and OA's own predictive work is always `background`. A class the runtime sets
+outranks the record's own, and the runner writes it into the record the
+next time it holds the job's lease. The runner MUST start waiting work
+`interactive` first, then `normal`, then `background`. While an
+`interactive` job runs or waits, the runner MUST pause every running
+`background` transfer at once and start no other. A paused transfer
+releases its lease, keeps every byte that landed (DL-R34) and resumes from
+them when no `interactive` job runs or waits. Go only;
+`go/serve/schedule_test.go` holds an interactive job started during a
+background one to at least 80% of a throttled line in its second second. An
+app sets its own class at submission, within DL-R52's bounds.
+
+**[DL-R47] Apps take turns within a class.** Within a class, a free slot
+MUST go to the app holding fewer running jobs, then to the app whose last
+job started longest ago. An app holding half the runner's slots or more
+MUST yield a free slot to any other app with work waiting. No slot is left
+idle while work waits. The app is the program the provider authenticated as
+the job's owner; work with no authenticated owner takes its turns as one
+app. A running job keeps its slot when another app's work arrives. Go only;
+`go/scheduler_test.go`.
+
+**[DL-R48] At most six connections to one host.** The runtime MUST keep at
+most six requests open to one host at once, counted across every job, every
+range of each and every redirect hop. A host is a scheme, a lowercased name
+and a port other than the scheme's default. A request beyond the sixth
+waits for a response body to close. Six is the browsers' limit, and it
+keeps OA within hosts' rate limits. Go only; `go/scheduler_test.go`.
+
+**[DL-R49] A host's Retry-After holds every job, and other retries are
+jittered.** A 429 or 503 carrying `Retry-After`, as seconds or an
+HTTP-date, MUST hold the requests DL-R53 names, from every job, until that
+time, for at most 24 hours. A deadline the caller's context carries caps
+the wait. A request that would wait 30 s or less waits at the host. A
+longer wait ends the attempt retryably without sending it, and its failure
+says `server asked to wait <duration>`. A job whose last attempt a host
+asked to wait is tried again when that time comes, in place of its retry
+backoff. A job whose every source key is held is not started (DL-R53). A host that
+fails two or more requests in a row (a transport error, a 5xx, or a 429 or
+503 without `Retry-After`) is cooled down for every job together, for a
+fully jittered time that doubles with each failure up to 30 s. Any other
+answer ends the row. Other retryable failures back off with full jitter:
+uniform between 5 s and JOB-B2's bound for the attempt, drawn from the
+job's id and epoch so every sweep reads the same time. The cooldown and the
+six-connection cap (DL-R48) are per host and live in the runtime's memory.
+The `Retry-After` holds outlive a restart as DL-R53 says. Go only;
+`go/serve/schedule_test.go` holds that no request reaches a host before its
+`Retry-After` time.
+
+**[DL-R50] Two jobs for one digest make one transfer.** While a job runs,
+another job with the same artifact digest MUST wait for it, in place of a
+transfer of its own, when the waiting job could fetch the running job's first
+source itself and meets the bound of every source the running job names
+(DL-R54, conditions 2 to 4). For an open first source the waiting job names
+that locator without a credential; for a bound one it meets that source's
+bound. The store's reuse check decides again when the transfer ends. It
+lends the running transfer its class. When the transfer ends, the waiting job takes the bytes
+from the store's proven copy (DL-R28), and each destination gets them. Any
+other job runs its own transfer: knowing a digest grants no bytes, and a
+transfer that opens another app's own server first holds back nobody else's
+job. Go only; `go/serve/schedule_test.go` holds that two apps asking for
+one digest make the origin send its bytes once.
+
+**[DL-R51] A proven file is offered to OA's model packer.** A runner MAY
+carry a `Proven` hook. After a job's bytes are proven against a SHA-256 and
+delivered to their final path, from the sources or from the archive
+(DL-R44), the runner tells the hook the operation, that absolute path, the
+digest, the size and the app that submitted the job when it knows it. The
+hook MUST return at once, and nothing it does changes the job: a hook that
+panics is recovered, and the job's outcome is already written when it
+runs. The runtime's hook queues safetensors and GGUF files for OA's model
+packer (provider kit INF-MP15); a delegated (NAS) execution proves its
+files on the NAS and tells no hook. Go only; `go/serve/proven_test.go`
+holds the hook's calls, and `serve/runtime_modelpack_windows_test.go` the
+runtime's queue.
+
+**[DL-R52] An app sets its class at submission.** The download provider
+declares `abstraction.download/schedule@1` (`submit_extensions`) settable at
+submission, through the extensions of `SubmitWithExtensions` or of a
+`SubmitSet` member (abstraction-job JOB-A20). At acceptance it lands in the record as DL-R46 reads it. An app sets
+`interactive`, `normal` or `background` for its own jobs with no right and
+no prompt: a class orders the person's own downloads and grants no bytes,
+credential or egress. An absent field, an absent key, an absent class and a
+class `schedule_classes` does not name read as `normal`. Another key is
+dropped with one log line (JOB-A20). An app holds at most four jobs as
+`interactive` at once, running or waiting: its running interactive jobs
+count first, then its waiting ones in the store's order, and a further one
+reads as `normal`, with one log line, until one of the four ends. DL-R47's
+turns apply within the class. A class the runtime sets (DL-R46), such as the
+Panel's "Download now", is outside the app's four. A provider that predates
+JOB-A20 answers `SubmitWithExtensions` with `unknown_method`; the SDKs call
+Submit once with the same submission and identity, and the job runs
+`normal`. An app sets it as the extension named by `submit_extensions`, whose
+value is `{"class": <one of schedule_classes>}`; both constants are generated
+in every language. In 0.9.0 an app sets
+its class once, at submission. Go only; `go/serve/submit_class_test.go`
+holds an app's interactive submission pausing its running background job,
+its fifth interactive job read as normal and the bounds, and
+`abstraction-facade/go/client/jobs_extensions_test.go` the job running
+normal behind a provider that predates JOB-A20.
+
+**[DL-R53] A 429 holds one credential at one host.** A 429 carrying
+`Retry-After` MUST hold the key of its host and the identity of the
+credential the request carried, and no other key. The hold covers every
+request to that host that carries the same named credential of the same
+account, from every app and job. The identity is the account and the
+credential's name, the pair the credential store seals under; the secret
+never enters the key. A request carries the credential when its hop applied
+it: a redirect to another origin goes without it (DL-K5) and is held as an
+anonymous request. Anonymous requests share one key per host. A 503 carrying
+`Retry-After` MUST hold the whole host, every key at it. The failure-row
+cooldown and the six-connection cap stay per host (DL-R48, DL-R49). A job
+whose every source key is held is not started: each source's key is its host
+with the credential it names and the account of the app that submitted the
+job, or the host's anonymous key. The account is the one the provider
+authenticated as the job's owner; a runner without one uses its own
+process's account. The runtime keeps the holds that are still ahead in
+`download-host-waits.json` in its state folder, written to a temporary name
+and renamed over it at each new hold, and reads them when it starts. The
+file names each hold's host, and for a 429 the account and the credential's
+name, never a secret. It keeps at most 256 holds, the latest ending; an
+expired hold is dropped and one past 24 hours is cut to 24 hours. A missing
+file holds nothing; an unreadable or malformed one holds nothing and writes
+one log line. Go only; `go/serve/holds_test.go` holds that app A's
+credentialed 429 leaves app B's anonymous download at that host running, that
+an anonymous 429 leaves a credentialed one running, that a 503 holds both,
+and that a restarted execution sends a held key nothing before its time.
+
+Reasoning: a server counts a rate limit against the identity it sees, the
+token for a credentialed request and the machine's address for an anonymous
+one. Two apps using the account's `hf` send one token and share its quota,
+so a per-app hold would let the second spend that token's standing during
+the wait. A per-host hold would let one app's token limit stop other apps'
+anonymous downloads and other tokens. A 503 reports the server's own state,
+which every client shares (`decisions/RULINGS-2026-11-23-downloads-d2.md`,
+ruling 2).
+
+**[DL-R54] Reused bytes follow the source that delivered them.** A
+finished file carries a provenance, read from the sources of its job that
+delivered bytes; a redirect target counts as the source that redirected to
+it. A source that names no credential and whose locator has no userinfo and
+no query is open. One that names no credential and whose locator has
+userinfo or a query is bound to that exact locator, as a presigned URL is.
+One that names a credential is bound to that credential name at that host
+(scheme, name and port, as DL-R48 keys a host). A file assembled from
+several sources carries every one of their bounds. A job MUST take a
+finished file's bytes, from the store (DL-R28), the archive (DL-R44) or a
+running transfer (DL-R50), only when one of these holds:
+
+1. its app is the authenticated owner of the job that fetched them, program
+   and account as the job provider authenticated them and never a record
+   field. This applies to store records only;
+2. the provenance is open;
+3. for a locator bound, the job names the identical locator, byte for byte;
+4. for a credential bound, the job names a source on that host with that
+   credential name, in the account that fetched the bytes (an account
+   the provider could not name matches none), DL-K1 admitted
+   it, and the applier's `Check` allows it for the job's own source at the
+   moment of reuse. That check asks nobody (DL-K4): a rule removed since
+   admission stops the reuse and raises no question.
+
+Any other job fetches from its own sources. A job that may not take a copy
+sees no trace of it: the copy is not offered, and the job gets no step, no
+waiting word, no app-visible log line and no faster path. The runner alone
+writes `extensions["abstraction.download/provenance@1"]`
+(`provenance_extensions`): `sources`, the indices into the spec's sources
+that delivered bytes in any attempt, and `bounds`, the bounds of bytes it
+took from another record or an archive entry. Each source is recorded before
+it is opened, so the record names a superset of the sources that delivered.
+A job that starts with no proven byte starts an empty provenance, which
+replaces any value the record carried. A job handed to a delegate, its
+delegated delivery and the bytes a delegate leaves for a local resume take
+every spec source, since a delegate may fetch from any of them, and keep the
+bounds the job had already inherited. A running
+transfer's joins (DL-R50) weigh the bounds of bytes it took from the archive
+or another record as well as its sources', and the scheduler asks each
+`Check` before it takes its own lock. A `Check` that has not answered
+within half a second counts as not met for that look, and its answer counts
+at a later one. A record without `provenance@1`,
+every record from before 0.9.0 among them, takes the bound of every source
+in its spec. A `provenance@1` the runner cannot read is reused by its owner
+alone. The archive's background copy writes `sha256/<hex>.source` beside an
+entry before it renames the entry into place: a JSON object whose `bounds`
+name the kind, the host and the credential name, or the SHA-256 of a bound
+locator. A credential bound there also names `account`: the lowercase hex
+HMAC-SHA-256, under the key of the account whose credential fetched the
+bytes, of `abstraction.download/account@2`, one NUL and the entry's
+lowercase hex digest. A job meets it when its own account's key gives the
+same tag for that digest. The tag differs for every entry, account and
+machine, so a reader of the archive learns no account and links no two
+entries, and the bound holds in the account and on the machine that
+fetched the bytes. The runtime keeps one random 32-byte key for its
+account in `download-account.key` in its state folder, written to a
+temporary name and linked into place, so two processes starting together
+keep one key, and gives it to no other account; the machine
+service keeps one key per account. The key never enters the store, the
+archive, a record or a log. A missing key, or a file that holds no key, is
+replaced by a new one with one log line; a read that fails for another
+reason is tried again at the next reuse. After a replacement, bounds tagged
+under the lost key are met by no job, and those jobs fetch from their own
+sources. A credential bound naming no
+account is met by no job. A locator, an account name, a key and a secret
+are never written there, and its path is built from the validated digest. Open bytes get no
+sidecar, and a sidecar left from an earlier entry is removed. An entry
+without a sidecar is open: the person placed it there, or 0.8.x wrote it. A
+copy an earlier runtime queued, which carries no provenance, is dropped from
+the write-back queue with one log line; the next verified download of those
+bytes queues them again. An entry whose sidecar cannot be
+read is reused by no job, and the runtime logs one line. Files of the
+person's own in the archive are open. A partial copy or a sidecar in
+`sha256/`, that folder listed in another case, and a listed file that is the
+content-name entry under another name, such as a hard link, are never
+candidates. Rule 1 never applies to archive entries,
+which are read across machines where app identities do not compare. Go
+only; `go/provenance_test.go`, `go/secfix_test.go`,
+`go/accountkey_test.go`, `go/archive/provenance_test.go` and
+`go/serve/provenance_test.go`
+(`decisions/RULINGS-2026-11-23-downloads-d2-amend.md` §2).
+
+**[DL-R54a] A box's job takes only its own box's bytes.** A job an OA box
+submitted (identity ID-O1) takes another job's proven bytes only when its own
+box fetched them, whatever their provenance, and never fills from the
+archive: naming a digest gives a box no file another owner fetched (box
+admission ruling of 2026-11-23, §3). Test: `TestABoxTakesOnlyItsOwnBoxsBytes`.
+
+**[DL-R55] A large artifact adapts its segments and re-balances them.** An
+artifact of 256 MiB or more (`Runner.SegmentFloor`), on sources that serve
+bounded ranges (DL-R34), MUST be fetched by a count of connections that
+starts at 4 and grows by one each measurement window (2 s,
+`Runner.SegmentWindow`) while the bytes landed per window rise by at least
+5%. The count MUST stay at most 16 and at most six for each distinct host
+among the serving sources (DL-R48). A step that did not raise the rate is
+taken back, and the count then holds for the rest of the run. When no range
+of the plan is left to start, a free connection MUST split the range still
+arriving with the largest remainder at the midpoint of what remains, when
+each half keeps at least 1 MiB, and fetch the second half. The range being
+split stops writing at its new end and ends whole there; its proven range,
+its landed checkpoints (DL-R34) and any source it falls back to all end at
+the new end. A split stays inside one range of the plan, so no request
+crosses a boundary a source published, and every range keeps the response
+checks of DL-R5 to DL-R10 and the validators of DL-V1, DL-V2 and DL-V4.
+Below 256 MiB, `Runner.Connections` fetches the plan's ranges in order and
+nothing is split. `Connections` of one keeps every artifact in one stream.
+Go only; `go/serve/segments_test.go` holds a 32 MiB artifact, past a
+lowered floor, on an origin that throttles each connection, arriving at
+least twice as fast as one stream can, and `go/segments_test.go` the split
+of a slow range, the count growing to the host cap and a stopped segmented
+transfer keeping what landed.
+
+**[DL-R56] OA orders the sources of the requests it builds.** The runtime
+MUST keep, per source, a measured rate and a health: the source is a host (a
+scheme, a lowercased name and a port other than the scheme's default, as
+DL-R48 counts it), and the download archive (DL-R44) is one source. The rate
+is the bytes per second every response body open at that source moved
+together, smoothed with each new sample weighed 0.3, from a window of at
+least 256 KiB that closes after 2 s or when the last body there closes. A
+redirect's bytes count for the host the job names. The archive's rate comes
+from its copies. The health is the failures in a row: a transport error or a
+5xx, ended by any answer below 400. A record is believed for one hour; an
+older one reads as unmeasured. The runtime keeps the records in
+`download-sources.json` in its state folder, written to a temporary name and
+renamed over it at most every 5 s, and reads them when it starts. The file
+names each source by its host and the archive by the word `archive`, never a
+path, a query or a secret; it keeps at most 256 records, the most recent. A
+missing file holds nothing; an unreadable or malformed one holds nothing and
+writes one log line. A job one of OA's own programs submitted (Setup,
+Catalog, model downloads: an operator program of the runtime's own account,
+as the provider authenticated the job's owner) is a request OA built. Its
+sources MUST be tried by their measured rate: measured sources trade places
+among themselves, fastest first; an unmeasured source keeps its place; a
+source with two failures in a row goes after every healthy one. Such a job
+checks the archive first, as DL-R44 does, unless the archive's measured rate
+is below three quarters of its fastest measured source's; then the archive
+is not used for that attempt. Every other job keeps its own order (DL-S15)
+and checks the archive first (DL-R44). Go only; `go/sourcerecords_test.go`
+and `go/serve/sources_test.go`, which holds an archive preferred when it is
+faster and passed over for OA's own job when the records measure it slower.
+
+A job for a confirmed model member checks the archive first whatever its
+measured rate (DL-R61).
+
+**[DL-R57] A download continues across the archive and its sources.** A
+runner whose archive keeps what it copied MUST checkpoint the archive copy's
+bytes as the job's proven prefix every `PersistInterval`, after a sync,
+including while the copy is silent, and once more when the copy ends without
+the file. A crash then loses at most one persistence interval of them. A
+copy that stalls or fails to read keeps its bytes; bytes that differ from the
+digest are removed as before (DL-R44). The next attempt continues from that
+prefix: from the archive when it answers, which rehashes the prefix and
+copies the rest, or from the sources, which ask only for the rest (DL-R1). A
+job whose proven bytes are one prefix from its sources is offered to the
+archive at the end of that prefix; a job with holes goes to its sources. Each
+archive entry's bounds are written into the job's provenance before its first
+byte is copied, as a source is marked before it is opened (DL-R54). A digest
+mismatch over bytes that crossed the archive and the sources is a resumed
+mismatch (DL-R40): the job restarts from zero and is not ended. Go only;
+`go/archive_resume_test.go` and `go/archive/resume_test.go`.
+
+**[DL-R58] The job pool adapts to the throughput.** A runner without a
+fixed `Workers` count MUST start at most 3 jobs at once (`PoolMin`) and MAY
+run up to 8 (`PoolMax`). Every window, 2 s by default (`PoolWindow`), it
+measures the bytes all its jobs wrote. While every slot runs a job and more
+work waits, it adds one job; it keeps that job when the next window's
+throughput rose by at least 5%, and otherwise takes it back and keeps its size
+for 30 s. A full pool whose throughput falls below 70% of what it settled at
+gives up one job. When the volume holding its downloads has less than 4 GiB
+above the disk's floor (DL-R45), the pool returns to 3 jobs. A smaller pool
+stops no running job; it starts nothing new until fewer jobs run than its
+size. Classes, turns and joins (DL-R46, DL-R47, DL-R50) decide which jobs
+fill the slots. Go only; `go/pool_test.go` holds the decisions and
+`go/serve/pool_test.go` the served pool growing past 3 jobs on origins that
+throttle each connection.
+
+**[DL-R59] A download's rate and ETA come from the service.** The runner
+that moves a job's bytes MUST measure its rate from every byte that lands,
+across all its segments and the archive's copy, over the last 5 s of the
+job's transfer time. The transfer time runs only while the job transfers: a
+pause or a preemption stops it, and a resumed job carries its rate on from
+the bytes before the pause. A segment that restarts, splits or joins the
+count changes the rate only through the bytes it delivers. The ETA is the
+bytes left divided by that rate. It appears only once the job's total is
+known and the job has transferred for 3 s. The rate, the ETA, the bytes
+done and the total live in the runtime's memory beside the record, and a
+restart measures again from the next bytes. A large file's ETA is within
+15% of the time the rest then takes from its first 10% on, at the rate in
+force. Go only; `go/status_test.go` holds the window and the pause, and
+`go/serve/eta_test.go` holds the bound on a throttled origin across a rate
+change halfway through a file fetched in segments, and the ETA shown at
+once after a pause for interactive work.
+
+**[DL-R60] Every waiting download names what holds it.** A download that is
+accepted, unfinished and moving no bytes MUST report one waiting word
+(abstraction-job JOB-A15) while any of these holds it. Observation reads the
+record's own word first (DL-N5), then the runtime's live word.
+
+| Word | Holds the job until |
+|---|---|
+| `pool:ahead:<n>` | a slot frees; `n` downloads are running or go before it (DL-R46, DL-R47, DL-R58). Every snapshot an app reaches reads `pool:ahead` with no count; the count is the person's, under DL-O2 |
+| `pool:interactive` | no `interactive` job runs or waits; a running `background` job paused for one reads it too (DL-R46) |
+| `pool:disk` | the disk has room again: the pool keeps 3 jobs near the disk's floor, and this job waits for a slot (DL-R45, DL-R58) |
+| `pool:shared` | the running transfer of the same bytes ends, and the job takes them from the store (DL-R50) |
+| `server:limit` | one of the host's six connections closes (DL-R48) |
+| `server:wait:<unix seconds>` | the time a host's `Retry-After` named, for every source the job may use (DL-R49, DL-R53) |
+| `backoff:retry:<unix seconds>` | the job's next try after a failure, or the end of a failing host's cooldown (DL-R49) |
+| `network:metered`, `network:unavailable` | as DL-N5 and DL-N8 say |
+| `dependency`, `group:staged` | the job service's words (abstraction-job JOB-Y3, JOB-Y5) |
+
+The scheduler writes its words at each look, every 500 ms while jobs run
+and at each sweep, and a request names its host wait while it waits. A job
+whose request waits at a host beside segments that move bytes reads no
+word. A word names no host, locator, credential or other app, and a job that
+may not take another job's bytes (DL-R54) never reads `pool:shared`. Go
+only; `go/serve/waiting_reasons_test.go` holds each word through the
+acceptance provider's `ObserveWork`, and `go/serve/network_test.go` the
+network's.
+
+A runtime killed mid-transfer, as a reboot kills it, loses at most one
+persistence interval of bytes (DL-R34, DL-R39): `go/serve/reboot_test.go`
+kills the service during a single stream and during adaptive segments, and
+holds the bytes the origin sends again after the restart to one interval's
+worth beyond the open connections' buffers.
+
+**[DL-R61] Download keeps every confirmed model member.** A verified delivery
+is a confirmed member when it matches the Job owner's durable accepted model
+offer member, or its SHA-256 belongs to a model set pinned by ModelHost,
+PyTorch or ModelCatalog. The runtime builds the lookup of compiled pins once
+at start. An ordinary request supplies no model-set authority.
+
+The runtime enqueues each confirmed member through the existing chosen
+archive writer, with the delivery's provenance. The writer accepts each member
+at any size and preserves its archive reserve. Accepted offer downloads keep
+the person's explicit choice. Automatic keeps follow Keep a copy of new
+downloads. A confirmed transfer that still needs archiving leaves verified
+local bytes and a durable chosen record before it publishes a delivered job.
+With unreadable Config the destination remains unresolved until it can be
+read. Start, native Config changes and queue activity wake the writer. Archive
+reserve refusals retain the model member and its partial for a later pass.
+For other downloads, the 50 MiB floor stays in force.
+
+A job whose request names a confirmed member checks the archive before its
+sources whatever their measured rates. The existing DL-R44 miss, mismatch
+and copy limits apply. An isolated runtime whose state names no archive folder
+uses the account's download archive. A folder named by its own state takes
+precedence. Tests that supply their own archive use that archive.
+
+To prove a complete set, a fresh runtime state restores every member through
+private archive-only Download and verifies its bytes. If a member is absent
+or fails verification, that restore returns `ErrArchiveRestoreUnavailable`
+and opens no other source. Ordinary requests cannot select archive-only work.
+
+**[DL-R62] The archive keeps a model file the person chose.** (Ruling m-2,
+`decisions/RULING-2026-12-05-big-batch.md` section 2.) The person keeps one
+of OA's model files in the download archive from the Panel's Storage page
+(storage `STO-W19`). The copy is a chosen write-back of the file's plain
+copy under its content name, at any size, with the archive's reserve, and
+it resumes its partial after a restart. A file of a model set OA pins came
+from an open source and may make a new entry. Any other file is only
+verified against an entry already there, which keeps the provenance its
+download recorded (DL-R54), and otherwise answers `unknown_source`. The
+archive state records each full hash of the entry equal to its name with
+the entry's occurrence: its file and folder identities, size and time.
+That record only shows the copy as kept. Removing the PC's copy proves the
+archive copy again: the entry is read in full and hashed after the
+person's click, and the entry must still be the occurrence that hash read
+under the model catalogue's lock. A later download of that file fills
+from the archive (DL-R44, DL-R61). Go: `archive.Kept`, `archive.KeepCopy`,
+`archive.ProveKept`, `archive.WaitKept`.
+
+## Operator
+
+The person's view of every app's downloads, and the raise behind the Panel's
+"Download now". `operator.thrift` defines it as
+`abstraction.download/operator@1`, served on the job provider endpoint beside
+`abstraction.job/operator@1`. Decided in
+`decisions/RULINGS-2026-11-23-downloads-page.md`.
+
+**[DL-O1] Two actions decide the operator, per call.** `resource_actions`
+names exactly `abstraction.download/operator.read`, which decides
+`ListDownloads`, and `abstraction.download/schedule.raise`, which decides
+`RaiseOperation`, each on the resource `abstraction.download/operator@1`.
+Every call MUST ask the configured decision, with no cached permit, before
+any record is read. With no configured decision every call is `forbidden`;
+a decision that cannot be obtained is `unavailable` and reads or changes
+nothing. Neither action asks a first-use question. The runtime registers both
+beside the job's actions, and each operator program holds both by
+installation when a download executor is composed. `inventory.read` grants
+neither: JOB-A13 keeps the submitting program off every job snapshot and
+unit.
+
+**[DL-O2] A row names the app that asked.** `ListDownloads` lists one
+`DownloadRow` per JOB-Y10 unit that holds at least one `download`
+operation, under `ListAccountUnits`' limit (1 to 64 rows), session, replay and
+gap rules. Its cursor is bound to the caller and to this listing, and never
+continues another listing nor theirs it. Each call reads at most 256
+records, counting every node of every unit it scans, units it leaves out for
+holding no download included. A page ends at a unit boundary, and an empty
+page that scanned records still advances. Finished units stay listed as
+long as the job store holds them. A row's head, group, state, progress,
+complete, cancellation_requested, label and failure are the unit's (JOB-Y10);
+its other fields cover the unit's download operations:
+
+- `app` is the display title of the program the provider authenticated as
+  the unit's owner, from the applications directory. The runtime and its
+  operator programs read `OpenAbstractions`. A program the directory does
+  not name reads its file's base name without its extension, and a subject
+  with no local file reads `Another program`; each fallback writes one log
+  line per program per process. The title never carries a path, an account
+  or a subject.
+- `schedule_class` is the highest class among the unit's unfinished
+  downloads, and `raised` is true when the person raised one (DL-O3).
+- `paused` is true when every unfinished download carries `pause` intent
+  (abstraction-job JOB-A21).
+- `bytes_per_second` sums the DL-R59 rates of its transferring downloads,
+  and `seconds_left` is the unit's bytes left at that rate, rounded up. It
+  appears only when every unfinished download's total is known and a rate
+  exists; zero means unknown.
+- `waiting` is the word of the first unfinished download by operation id,
+  skipping `group:staged` while a member still moves, with
+  `pool:ahead:<n>` in full (DL-R60), and `reason` its plain words (DL-O4).
+- `refusal` names the egress rule from `refusal_rules` that refused one of
+  the unit's downloads, read from its recorded failure: `scheme` (DL-G1),
+  `credential` (DL-G2), `redirect` (DL-G3), `address` (DL-G4),
+  `local_network` (DL-G5) or `refused_host` (DL-G6).
+- `failure` is the unit's, with a message of closed text: DL-G8's plain
+  reason for an egress refusal, a fixed sentence for a refused host and for
+  the credential rule, the disk floor's sizes (DL-R45), or else the cause in
+  words.
+
+A row carries no host, locator, credential name, path, subject or account.
+
+**[DL-O3] "Download now" raises a unit.** `RaiseOperation` reaches what
+`PauseOperation` reaches (abstraction-job JOB-A21) and marks every
+unfinished download in reach `interactive`, outside its app's four
+(DL-R52). The runtime records the raise in
+`extensions["abstraction.download/raised@1"]` (`raise_extensions`), the JSON
+object `{"class":"interactive"}`, which outranks `schedule@1` and every class
+the runtime sets (DL-R46). The runtime alone writes it: it is absent from
+`submit_extensions`, so JOB-A20 drops it from a `SubmitWithExtensions` or a
+`SetMember` with one log line. Until the runner writes the key into the
+record, the next time it holds the job's lease, the runtime keeps the raise
+in `download-raises.json` in its state folder, at most 4096 of them, so a
+raise outlives a restart. A raise leaves intent unchanged: a paused unit
+stays paused. A raise cannot be lowered. The answer is `OperatorIntent`:
+`unsupported` when the unit holds no unfinished download,
+`already_terminal` when every operation in reach ended, `cancel_requested`
+when one carries cancel intent (nothing is recorded), and `requested`
+otherwise, including a unit already raised.
+
+**[DL-O4] Plain words come from the service.** `reason` maps each waiting
+word to one English phrase of at most 64 bytes. A time argument reads as
+the seconds left at read time, rounded up and at least 1, and as whole
+minutes, rounded up, from 120 s.
+
+| Word | Reason |
+|---|---|
+| `intent:paused` | Paused |
+| `pool:ahead:<n>` | 1 download ahead; `<n>` downloads ahead |
+| `pool:interactive` | Waiting for a more urgent download |
+| `pool:disk` | Waiting for disk space |
+| `pool:shared` | Getting the same file from another download |
+| `server:limit` | Waiting for a free connection to the server |
+| `server:wait:<t>` | Server asked to wait 40 s |
+| `backoff:retry:<t>` | Trying again in 20 s |
+| `network:metered` | Waiting for an unmetered network |
+| `network:unavailable` | Waiting for a network |
+| `dependency` | Waiting for another job |
+| `group:staged` | Waiting for the other files |
+| any other word | Waiting |
+
+Go only; `go/serve/operator_test.go` and
+`abstraction-facade/go/runtime/download_operator_rights_test.go` hold the
+rows, the rules, the budget, the raise and the words.
 
 ## Versions
 
@@ -583,15 +1193,26 @@ state the class of each kind it keeps (`research/storage-classes/DECISION.md`
 §3, §8, D6; `research/storage-classes/REVIEW.md` finding 2). The explicit
 service-owned collection pass adds the declared result retention and configured
 temporary grace, retains aliased or unobserved link counts, and excludes migrated
-and delegated destinations. Runtime scheduling remains off in 0.8.0; activation
-requires the separate installed/data-loss acceptance.
+and delegated destinations. The runtime runs this pass ten minutes after it
+starts and then once a day. Each pass reads `tmp_max_retention` again and uses
+it as the temporary grace, raised to at least one day; a pass whose setting
+cannot be read removes nothing. A result is collected only after `LinkResult`
+gave it another name (JOB-A17), and only once no other name is left, for example
+after the person removed the staged model file that shared it. A result no
+caller linked stays, and so does a linked result whose other name exists. A
+visible complete result found with another name and no recorded link, as
+`LinkResult` left them before it recorded links, gains the record in that pass.
+Each removal writes one `abstraction.storage/retention.removed` log record.
 
 The runtime's `download-provider.json` is provider-binding `data`: it retains
-the selected backend and canonical NAS root beside the managed job store.
-It survives process restarts and is retained with that store. A changed binding
-is refused at startup so existing accepted jobs keep their provider. The NAS
-share is owned by its serving runtime and carries no storage class of this
-requesting runtime.
+the selected backend, the built-in `native` provider, beside the managed job
+store. It survives process restarts and is retained with that store. A changed
+binding is refused at startup so existing accepted jobs keep their provider. A
+0.8 store bound to the retired job-folder backend (`nas`) is kept aside whole
+at the first 0.9.0 start; its unfinished downloads are resubmitted to the
+built-in provider under their original caller binding and idempotency key,
+and one record, `download-migration.json` beside the store, states the count
+moved (architect ruling 2026-11-23, B4).
 
 ## [Intent](https://openabstractions.github.io/reference.html#concept-job.intent)
 
@@ -1099,6 +1720,13 @@ be a stable sort on ascending `priority`, so equal priorities keep the order
 the spec gave them. That order is behaviour: a local copy at `-100` is what
 turns a download into a copy.
 
+OA orders only the requests it builds itself (DL-R56); an app's order is
+kept. A request OA builds for a file it can fetch with a credential lists the
+same locator without the credential first and with it second: the
+credential is applied only after the anonymous request answers 401 or 403,
+and a public file lands open (DL-R54). The model service's resolved requests
+keep one credential name on every source (abstraction-model MODEL-C1).
+
 Every line ends in LF, including the last, and no CR appears anywhere. The
 record pins this too, for the same reason: a CRLF build disagrees with every
 other implementation about every line at once, and the diff shows nothing.
@@ -1333,103 +1961,11 @@ thing every person and every program can write.
 ### The delegate channel
 
 A `Delegator` hands a job to something that will still be working after this
-process exits. The `nas` delegate hands it to another runner, over a store
-both machines can open. This section collects the rules already declared
-above that bind each party, so a second implementer can write either half.
-It declares no rule of its own.
-
-**The channel is a shared record.** The requester opens the remote store as
-a `job` file store (a UNC path, a mapped drive, a mounted share), submits a
-record into it, and reads that record back. The delegate is a runner
-sweeping the same directory through its own filesystem. Neither side opens
-a connection to the other, and no message format exists beyond the record
-the job module already defines. `go/nas/nas.go` imports `os`, `path`,
-`path/filepath` and the two modules, and reaches the far side only through
-`job.Store`.
-
-Two functions in the same package are configuration. `Find`
-(`go/nas/find.go`) sends SSDP and mDNS multicast to look for a host that
-might hold a store, and `Check` writes and re-reads one probe byte to prove
-the share is writable. Both run when a person is choosing a store, carry no
-job and no record, and a configured delegate calls neither. A delegate
-learns of new jobs from its own sweep alone.
-
-**What the requester writes.** A record of kind `download`, submitted with
-a fresh id in the remote store, holding a spec that differs from the local
-one in two places. `sink.final` is rewritten to
-`<dir>/<basename of the local final>`, relative and slash-separated, so the
-far side resolves it against its own view of the root (DL-R20). `spec.request`
-carries the local record's id, which is how a handoff whose answer was lost
-is found again by reading the remote records' own specs. The local record
-keeps `delegation = {system, external_id}`, where `external_id` is the
-remote record's id, and its `progress` becomes a cache of what the remote
-record last said.
-
-**What the delegate obeys.** It is a runner over a store several machines
-can write, so every rule for that position applies unchanged:
-
-- A relative destination resolves against the delegate's own root (DL-R20);
-  an absolute one is refused outright by a runner in this position (DL-R30)
-  and by any machine whose convention it is not written in (DL-R21, DL-S5
-  to DL-S7).
-- A destination that resolves outside the root is refused (DL-S8), and one
-  that names the store's own layout is refused (DL-R22, DL-S9), with
-  `work/<id>` the one path the job may write (DL-R23, DL-S10, DL-S11),
-  compared by the rules that do not vary with the host (DL-S12 to DL-S14).
-- A credential named in a record is resolved on the fetching machine and
-  refused for a host it is not bound to (DL-R29); a host this machine's
-  policy will not open is *not now* (DL-E8). Both are the delegate's own
-  answers.
-- Bytes its own store has already proven are used before any source is
-  opened (DL-R28). On this channel that matters most, because the
-  delegate's earlier deliveries are files the requester cannot see and the
-  record cannot name.
-- Intent is honoured (DL-R25 to DL-R27); a failure is recorded with its
-  class (DL-E1 to DL-E3, DL-E14); the digest decides (DL-R15, DL-R16); and
-  it runs the same transfer rules as any other runner, DL-R1 to DL-R14.
-
-**What the requester obeys.** It verifies what the delegate delivered
-(DL-R17), because the bytes crossed a network twice. It returns a job whose
-handle no longer resolves to `pending` with its sources and checkpoint
-intact (DL-R18, DL-R19). It publishes the dispatch rule's answer in place
-of the head of the chain, because a delegate is reached only through a
-runner (DL-R33).
-
-**What stays with the requester.** A resume offset stays local: the proven
-bytes are on the requester's disk, the delegate has its own store and its
-own partial, and an offset for a file the far side does not hold produces
-the right length and the wrong contents. The `nas` delegate therefore
-declines `resume` as a capability, so a locally interrupted job stays
-local. The checkpoint stays local for the same reason.
-
-**How this compares with the job service.** The job module's `RemoteStore`
-and `Serve` carry the same `Store` semantics over a socket, with a
-generated `Request`/`Response` envelope, a `Verdict` enum, and one
-newline-terminated JSON exchange per connection. This channel has a file for
-framing, no envelope and no operation field: the operation is implied by
-which part of the record changed, and a refusal is a local error in the
-requester's own process. What the two share is the record schema, the
-lease, the epoch, and polling as the way either side learns something
-changed.
-
-**A record written from two hosts.** Both sides write this record: the
-requester submits it, sets intent on it without a lease to pause or cancel,
-and claims it to acknowledge or abandon; the delegate claims it,
-checkpoints it and ends it. The lease and its epoch make one writer
-authoritative at a time and are the whole of the mutual exclusion here. The
-file lock underneath them is unshared, because a byte-range lock taken over
-SMB and a `flock` taken on the server's own volume do not meet. Measured in
-`abstraction-cas/README.md`: writers on two hosts on one file lost or
-refused 147–149 of 2150 updates across three runs, while six writers in
-three languages on one host lost none of 1800. The job module's own page
-states the consequence, that a record written from two hosts needs a
-protocol that store does not have, and this channel is that case. How often
-it bites here, where the two sides write at different moments in a job's
-life, is unmeasured. Since 0.8.0 the Go `job` file store refuses a root on a
-share when it opens (`abstraction-cas` `CONTRACT.md` CAS-L2), so `nas.New`
-and `Check` refuse such a store with that reason, and a runtime configured
-with one stops at start and pins no provider. The channel waits for a
-requester that reaches the far runner through a service.
+process exits: BITS on Windows, or another runtime's job service reached as a
+remote delegate. The job-folder `nas` delegate, which wrote records into a
+store both machines opened, was retired in 0.9.0 (architect ruling
+2026-11-23, B2). A NAS holds the download archive (DL-R44), and a NAS that
+should run downloads itself is a paired runtime.
 
 Obligations the implementation places on a delegate that no id states yet
 are listed under [Not built](#not-built).
@@ -1640,6 +2176,9 @@ treated as, and a *not now* costs one more sweep where a *no* throws the
 download away (DL-E6). `4` is *unknown* and MUST NOT be folded into `1`:
 `ErrOutcomeUnknown` means a delegate may still hold the job, so retrying is
 unsafe and giving up is wrong.
+The `openabstractions` binary's one exit table, `RUN-E2` in
+`serve/CONTRACT.md`, takes these numbers and adds `5` failed and `6` still
+waiting.
 
 **[DL-E10] The numbers are this module's, and `sysexits.h` maps onto
 them.** BSD's taxonomy is the same: `EX_TEMPFAIL` (75) is *not now*,
@@ -1673,6 +2212,27 @@ different `0` from this vocabulary's.
 | what | bound | rule |
 |---|---|---|
 | lease TTL before a killed runtime's job is adopted | 30 s plus one sweep | DL-R35 |
+| requests open to one host at once | 6 | DL-R48 |
+| an artifact fetched in adaptive segments | 256 MiB or more | DL-R55 |
+| adaptive segments of one artifact | from 4, at most 16, six per host | DL-R55 |
+| either half of a split range | at least 1 MiB | DL-R55 |
+| jobs one runner runs at once | from 3, at most 8 | DL-R58 |
+| records one `ListDownloads` call reads | 256, skipped units included | DL-O2 |
+| raises kept before their records carry them | 4096 | DL-O3 |
+| a download's rate is averaged over | its last 5 s of transfer | DL-R59 |
+| transfer before an ETA appears | 3 s | DL-R59 |
+| a large file's ETA error from its first 10% on | 15% | DL-R59 |
+| the pool returns to 3 jobs | under 4 GiB above the disk's floor | DL-R58 |
+| stopped streams' hash states one process keeps | 256 | DL-R2 |
+| one app's `interactive` jobs, running or waiting | 4 | DL-R52 |
+| submission extensions | 8, keys of 128 bytes, values of 1 KiB | DL-R52, abstraction-job JOB-A20 |
+| a host's wait a request takes in place | 30 s | DL-R49 |
+| a host's Retry-After | at most 24 h | DL-R49 |
+| Retry-After holds kept across a restart | 256 | DL-R53 |
+| source records kept across a restart | 256, each believed 1 h | DL-R56 |
+| archive passed over for OA's own job | below 3/4 of its fastest source's rate | DL-R56 |
+| a failing host's cooldown | up to 30 s, jittered | DL-R49 |
+| retry backoff | uniform in 5 s to JOB-B2's bound | DL-R49 |
 | spec nesting a tree-building reader accepts | 1000 levels | DL-S25 |
 | nesting inside a job record | 64 levels (JOB-J8) | DL-S25 |
 | a dropped request file that is read | at most 64 KiB | DL-W2 |
@@ -1686,13 +2246,11 @@ Implementations and what each claims:
 | `HTTP` | Fetcher | `http`, `https` | yes, `Range` | **no** | working; the runtime runs it |
 | `File` | Fetcher | `file`, `smb` | yes, seek | **no** | in the Go package; the runtime does not run it |
 | `bits` | Delegator | `http`, `https`, `smb` | yes | **yes** | in the Go package, 12 tests against real BITS; the runtime does not run it |
-| `nas` | Delegator | `http`, `https` | **no**: declines `resume`; the far side resumes its own partials | **yes** | the runtime runs it over a store on its own host's volume; a share root is refused (CAS-L2, `docs/REMOVED.md` entry 14), and the Synology verification predates that refusal |
 
 A caller asks for bytes, and the runner offers the job to whatever is
 registered and capable (DL-R24, DL-R33); registration comes from
-configuration. A NAS outranks BITS because it is always on; BITS outranks
-in-process because it survives this process exiting. No argument anywhere
-names a hop; see [`addon-synology`](https://github.com/openabstractions/addon-synology).
+configuration. BITS outranks in-process because it survives this process
+exiting. No argument anywhere names a hop.
 
 ## Divergences
 
@@ -1732,8 +2290,9 @@ names a hop; see [`addon-synology`](https://github.com/openabstractions/addon-sy
   is opaque payload the module above extends.
 - **DL-R22, DL-R23: authority is designation.** Local IPC is normally
   secured by what the platform says about the other end of a socket
-  (`SO_PEERCRED`, macOS `LOCAL_PEERTOKEN` with a code-signing requirement,
-  `GetNamedPipeClientProcessId`), and this module asks for all of them
+  (`SO_PEERCRED`, the validated code of a macOS XPC request,
+  `GetNamedPipeClientProcessId`; a macOS `AF_UNIX` caller is proven to
+  `pid` at most, ruling 11 of `decisions/RULINGS-2026-11-24-backlog-batch.md`), and this module asks for all of them
   through `abstraction-identity`. Their answer MAY refuse a caller and MUST
   NOT authorise one, because what a platform says about the other end of a
   local socket can name the wrong process. What carries rights is a
@@ -1757,10 +2316,8 @@ names a hop; see [`addon-synology`](https://github.com/openabstractions/addon-sy
   caller is the forwarding runtime's certificate subject; the agent behind
   it is an unverified label.
 
-- **DL-R37's runtime activation and placement.** The explicit pass exists
-  behind the existing Job journal owner, with no scheduled pass in 0.8.0.
-  Activation is a separate 0.9.0 change after installed/data-loss acceptance.
-  The runtime still places no `tmp/` directory and has no low-space trigger
+- **DL-R37's placement and low-space trigger.** The runtime schedules the
+  pass daily. It places no `tmp/` directory and has no low-space trigger
   (`research/storage-classes/DECISION.md` §4, §8). Caller-named destinations,
   migrated work and delegated/NAS storage remain outside this collector.
 - **The destination at the wire.** Prose says destination; the spec
@@ -1769,13 +2326,8 @@ names a hop; see [`addon-synology`](https://github.com/openabstractions/addon-sy
   `request.thrift` carries no destination field today: the service owns
   result allocation (DL-R36).
 - **DL-E9 in every command.** `openabstractions download` exits with the
-  runtime's job codes (`serve/jobs.go`): `1` no runtime resolved or a
-  transport failure, `3` refused, `4` unavailable, `5` ended failed or
-  cancelled, `6` unknown, `7` still waiting. DL-E9 has `1` for *not now*
-  and `4` for *unknown*, and DL-E10 requires its numbers. This is a code
-  defect held open by the runtime's `RUN-E2` (`serve/CONTRACT.md`): CQ-6
-  writes one exit-code table for the binary, and this table and the
-  command's codes converge on it (TODO, W0-03 repair rows). `modelget`
+  binary's one table, the runtime's `RUN-E2` (`serve/CONTRACT.md`), which
+  takes DL-E9's numbers and adds `5` failed and `6` still waiting. `modelget`
   speaks DL-E9's table as of 2026-09-08. The example `dlc`
   (`abstraction-download-over-curl/example/dlc.cpp`) still exits `1` for
   every non-delivered answer; its `3` for `list` and `watch` is already

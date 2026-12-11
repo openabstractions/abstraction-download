@@ -1,0 +1,18 @@
+{
+  "methods": [
+    {
+      "class": "read",
+      "contract": "abstraction.download/operator@1",
+      "idempotency_key": "",
+      "method": "ListDownloads",
+      "trait": "readonly"
+    },
+    {
+      "class": "effect",
+      "contract": "abstraction.download/operator@1",
+      "idempotency_key": "",
+      "method": "RaiseOperation",
+      "trait": "idempotent"
+    }
+  ]
+}
