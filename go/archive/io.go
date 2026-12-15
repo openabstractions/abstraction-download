@@ -207,19 +207,15 @@ func openWithin(path string, flag int, perm os.FileMode) (*os.File, error) {
 }
 
 // IsNetwork reports whether the folder is a share or a network
-// drive. The Windows answer reads no file; elsewhere a slow answer counts
-// as a network folder.
+// drive, within identity's default call time. A volume that did not say in
+// that time is not reported as a network folder. The Windows answer reads no
+// file.
 func IsNetwork(folder string) bool {
-	done := make(chan bool, 1)
-	go func() { done <- errors.Is(identity.LocalPath(folder), identity.ErrNotLocalPath) }()
-	timer := time.NewTimer(500 * time.Millisecond)
-	defer timer.Stop()
-	select {
-	case network := <-done:
-		return network
-	case <-timer.C:
-		return true
+	err := identity.LocalPath(folder)
+	if errors.Is(err, identity.ErrLocalityUnknown) {
+		return false
 	}
+	return errors.Is(err, identity.ErrNotLocalPath)
 }
 
 // The write-back queue, <state>\downloads\archive-out, holds per download a

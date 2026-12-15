@@ -324,7 +324,8 @@ def nightly_head(environ, message=None, clock=None):
     builds: the trees its head commit names and the end of the wait for
     siblings the evening has not pushed yet, which comes from the workflow."""
     branch = environ.get('GITHUB_REF', '')[len('refs/heads/'):]
-    trees = named_trees((message or head_message)(Path(environ['GITHUB_WORKSPACE'])))
+    # The step runs in its checkout: GITHUB_WORKSPACE itself for build.yml, GITHUB_WORKSPACE/<repository> for CodeQL.
+    trees = named_trees((message or head_message)(Path.cwd()))
     if not trees:
         raise SystemExit('nightly_workspace: this nightly commit names no Nightly-Tree, so no sibling head is known '
                          'to belong to it; publish.sh names every repository the evening prepared or found up to date')

@@ -1,6 +1,7 @@
 package serve
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -117,8 +118,13 @@ func (o downloadOperator) DeletePartial(id string) (operators.DeletePartialResul
 	}
 	ended, stop := o.reachEnded(id, "DeletePartial")
 	if stop == "forbidden" {
-		// Only the Panel window holds this right.
-		return operators.DeletePartialResult{Outcome: operators.DeletePartialOutcomeForbidden, Reason: "Use the OpenAbstractions Panel for this."}, nil
+		const reason = "Use the OpenAbstractions Panel for this."
+		asker := ""
+		if caller := o.view.Caller(); caller != nil {
+			asker = caller.Program
+		}
+		slog.Info("download operator: Delete partial file refused: the caller lacks "+partialDeleteAction, "asker.private", asker, "reason", reason)
+		return operators.DeletePartialResult{Outcome: operators.DeletePartialOutcomeForbidden, Reason: reason}, nil
 	}
 	if stop != "" {
 		return answer(operators.DeletePartialOutcome(stop))
@@ -126,6 +132,81 @@ func (o downloadOperator) DeletePartial(id string) (operators.DeletePartialResul
 	store := o.view.Store()
 	if inUse(store, ended) {
 		return answer(operators.DeletePartialOutcomeInUse)
+	}
+	var kept int64
+	for _, r := range ended {
+		kept += download.KeptBytes(store, r)
+	}
+	if kept == 0 {
+		return answer(operators.DeletePartialOutcomeNothingKept)
+	}
+	if o.e.Confirm == nil {
+		return o.deletePartial(ended, 0), nil
+	}
+	// The bytes cannot be brought back: the caller's route decides, and on
+	// the person's yes the delete runs once.
+	// A derived label reads "<host> · <file>"; the question names the file.
+	label := o.unitLabel(ended)
+	if _, file, ok := strings.Cut(label, LabelSeparator); ok && file != "" {
+		label = file
+	}
+	if label == "" {
+		label = "a model"
+	}
+	size := sizeWords(kept)
+	done, err := o.e.Confirm(o.view.Context(), o.view.Peer(), o.view.Caller(), HeldAct{Key: "download.partial_delete\x00" + id + "\x00" + strconv.FormatInt(kept, 10),
+		Words:  "delete the " + size + " kept from " + label + "'s download",
+		Detail: "Deletes: " + size + " kept from " + label + "'s download",
+		Action: partialDeleteAction, Resource: operatorResource},
+		func(context.Context) any { return o.deletePartial(ended, kept) })
+	if err != nil {
+		return operators.DeletePartialResult{Outcome: operators.DeletePartialOutcomeForbidden, Reason: err.Error()}, nil
+	}
+	return done.(operators.DeletePartialResult), nil
+}
+
+// sizeWords is n bytes as the person reads them: GB with one decimal from
+// 1 GB, whole MB below.
+func sizeWords(n int64) string {
+	if n >= 1e9 {
+		return strconv.FormatFloat(float64(n)/1e9, 'f', 1, 64) + " GB"
+	}
+	return strconv.FormatInt(max(1, (n+5e5)/1e6), 10) + " MB"
+}
+
+// HeldAct is an act Confirm holds for the person: its key, a repeated
+// identical act joining it; the words completing "Let <requester> ...?";
+// the act in person words for the details; and the action and resource
+// the runtime's log names.
+type HeldAct struct {
+	Key, Words, Detail, Action, Resource string
+}
+
+// The right Delete partial file needs and its resource.
+const (
+	partialDeleteAction = "abstraction.download/partial.delete"
+	operatorResource    = "abstraction.download/operator@1"
+)
+
+// deletePartial deletes what ended keep and writes the Activity line. With
+// shown above zero it deletes nothing when they keep more than the person
+// was shown.
+func (o downloadOperator) deletePartial(ended []*job.Record, shown int64) operators.DeletePartialResult {
+	answer := func(outcome operators.DeletePartialOutcome) operators.DeletePartialResult {
+		return operators.DeletePartialResult{Outcome: outcome}
+	}
+	store := o.view.Store()
+	if inUse(store, ended) {
+		return answer(operators.DeletePartialOutcomeInUse)
+	}
+	if shown > 0 {
+		var now int64
+		for _, r := range ended {
+			now += download.KeptBytes(store, r)
+		}
+		if now > shown {
+			return operators.DeletePartialResult{Outcome: operators.DeletePartialOutcomeInUse, Reason: "The download kept more since you were asked. Try again."}
+		}
 	}
 	var freed int64
 	for _, r := range ended {
@@ -142,7 +223,7 @@ func (o downloadOperator) DeletePartial(id string) (operators.DeletePartialResul
 		return answer(operators.DeletePartialOutcomeNothingKept)
 	}
 	o.activity(activityPartialDeleted, o.unitLabel(ended), freed)
-	return operators.DeletePartialResult{Outcome: operators.DeletePartialOutcomeDeleted, Freed: freed}, nil
+	return operators.DeletePartialResult{Outcome: operators.DeletePartialOutcomeDeleted, Freed: freed}
 }
 
 // inUse reports that an unfinished download continues one of ended's bytes:

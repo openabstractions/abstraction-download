@@ -1052,6 +1052,10 @@ removes each ended download's `work/<id>` partial and its DL-R28 stages. It
 keeps the job record, whose checkpoint then proves nothing. It answers
 `in_use` while a live download continues those bytes. A partial beside an
 app's own destination (`<final>.part`, DL-S17) is the app's file and stays.
+The bytes cannot be brought back, so the runtime's one gate holds the call
+for the person's one question, which names the size and the model; an
+elevated caller acts at once (panel calls ruling 2026-12-22 §1.6). A
+refusal answers `forbidden` with its reason and deletes nothing.
 
 **[DL-O8] Kept bytes are never unseen.** A unit with `partial_bytes` above
 zero stays listed, and job retention never retires its record while its bytes
@@ -1556,7 +1560,9 @@ records no failure. Observation reports the word beside the job's state.
 MUST leave the attempt waiting. `CancelWork` while waiting MUST end it
 `cancelled` with no source opened. A waiting attempt MUST hold no lease and
 no awake lease. A moving one holds its execution lease and requests wake under
-the authenticated job owner's existing rule. The Resource Book owns that wake
+the authenticated job owner's existing rule. For an owner that is a runtime
+image, the installation's awake rule stands for the runner's delegated acquire
+of an admitted job, and for nothing else. The Resource Book owns that wake
 lease; an absent or refused owner never becomes the runner's own wake grant.
 
 **[DL-N7] Constraints are evaluated where the bytes move.** A delegated or

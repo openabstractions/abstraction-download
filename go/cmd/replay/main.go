@@ -39,6 +39,9 @@ import (
 	"github.com/openabstractions/abstraction-download/go/abstraction/download/operators"
 	job "github.com/openabstractions/abstraction-job/go"
 	wire "github.com/openabstractions/abstraction-job/go/rec"
+	"github.com/openabstractions/abstraction-identity/listen"
+	resclient "github.com/openabstractions/abstraction-resource/go/client"
+	"github.com/openabstractions/abstraction-resource/go/wake"
 	watch "github.com/openabstractions/abstraction-watch/go"
 )
 
@@ -438,15 +441,45 @@ func (p *replay) fields(rec *job.Record) string {
 }
 
 // hold keeps the machine awake for the lease the record carries right now,
-// through Resource's native platform owner. This standalone conformance
-// fixture owns its request without selecting an installed runtime.
+// through the resource service's awake lease.
 func (p *replay) hold(alias string) string {
 	rec, err := p.store.Load(p.ids[alias])
 	if err != nil {
 		return outcome(err)
 	}
-	p.holds[rec.ID] = job.KeepAwake(p.store, rec)
+	held := job.KeepAwakeVia(resourceWake{}, p.store, rec)
+	if why := held.Why(); why != nil && !errors.Is(why, job.ErrNoLease) {
+		fmt.Fprintf(os.Stderr, "replay: hold %s: %v\n", alias, why)
+	}
+	p.holds[rec.ID] = held
 	return p.show(alias, nil)
+}
+
+// resourceWake holds the machine awake through the resource service of the
+// runtime that started this process. Run without one, or when that service
+// does not answer, it reports job.ErrAbsent and the job layer holds the
+// machine itself. Every answer the service gives stays that answer.
+type resourceWake struct{}
+
+func (resourceWake) Hold(who, why string) (job.Held, error) {
+	endpoint := os.Getenv("ABSTRACTION_RESOURCE_ENDPOINT")
+	if endpoint == "" {
+		return nil, job.ErrAbsent
+	}
+	return holdThrough(resclient.NewWithTransport(listen.FrameClient{Endpoint: endpoint}), who, why)
+}
+
+// holdThrough holds through client; only a service that did not answer
+// becomes job.ErrAbsent.
+func holdThrough(client wake.Leases, who, why string) (job.Held, error) {
+	held, err := (wake.Holder{Client: client}).Hold(who, why)
+	if err != nil && !errors.Is(err, wake.ErrNotPermitted) && !errors.Is(err, wake.ErrRefused) {
+		return nil, fmt.Errorf("%w: %v", job.ErrAbsent, err)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return held, nil
 }
 
 // show reports the verdict and then what the record looks like from outside.

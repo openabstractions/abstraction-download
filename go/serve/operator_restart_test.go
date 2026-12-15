@@ -2,7 +2,11 @@ package serve
 
 import (
 	"context"
+	"errors"
+	"io/fs"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -10,7 +14,9 @@ import (
 	"time"
 
 	operators "github.com/openabstractions/abstraction-download/go/abstraction/download/operators"
+	identity "github.com/openabstractions/abstraction-identity"
 	api "github.com/openabstractions/abstraction-job/go/abstraction/job/acceptance"
+	"github.com/openabstractions/abstraction-job/go/acceptanceprovider"
 )
 
 // rangeLine is a line that also records where each request started.
@@ -273,4 +279,102 @@ func TestTryAgainRestartsAModelOfSeveralFiles(t *testing.T) {
 	if fetched >= total+stopped.PartialBytes {
 		t.Fatalf("the sources sent %d bytes for a %d byte model that kept %d", fetched, total, stopped.PartialBytes)
 	}
+}
+
+// Delete partial file is held for the person's answer with the size and
+// the model in its words; a refusal deletes nothing and the yes deletes
+// once.
+func TestDeletePartialAsksWithSizeAndModelFirst(t *testing.T) {
+	body := testBody(8 << 20)
+	server := origin(t, &line{rate: 2 << 20, bodies: map[string][]byte{"/model": body}})
+	app := appBinding(t, "studio.exe")
+	var asked []HeldAct
+	allow, grow := false, ""
+	confirm := func(ctx context.Context, peer *identity.Peer, caller *acceptanceprovider.AuthenticatedSubject, act HeldAct, perform func(context.Context) any) (any, error) {
+		asked = append(asked, act)
+		if !allow {
+			return nil, errors.New("Not deleted: you chose Not now.")
+		}
+		if grow != "" {
+			// The download keeps more while the question is open.
+			f, err := os.OpenFile(grow, os.O_APPEND|os.O_WRONLY, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = f.Write(make([]byte, 1<<20))
+			if cerr := f.Close(); err == nil {
+				err = cerr
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			grow = ""
+		}
+		return perform(ctx), nil
+	}
+	p, _, root := waitingServiceRoot(t, "delete-asks", nil, HTTPExecution{Confirm: confirm})
+	who, head := submitAs(t, p, app, "model", requestOf(t, body, server.URL+"/model"))
+	execute(t, p)
+	operator := downloadOperatorOf(t, p)
+	rowFor(t, operator, head, "bytes on the way", func(r operators.DownloadRow) bool { return r.Progress.Done >= int64(len(body))/4 })
+	if _, err := p.BindBinding(app).CancelWork(who); err != nil {
+		t.Fatal(err)
+	}
+	kept := rowFor(t, operator, head, "its kept bytes", func(r operators.DownloadRow) bool {
+		return r.State == api.WorkStateCancelled && r.PartialBytes > 0
+	}).PartialBytes
+	// A caller without the right reads where to act, and nobody is asked.
+	refused := p.KindOperatorFor(appBinding(t, "agent.exe"), func(method string) acceptanceprovider.KindDecision {
+		if method == "DeletePartial" {
+			return acceptanceprovider.KindForbidden
+		}
+		return acceptanceprovider.KindAllowed
+	})
+	if got, err := operators.NewDownloadOperatorClient(refused.(operators.DownloadOperatorTransport)).DeletePartial(head); err != nil ||
+		got.Outcome != operators.DeletePartialOutcomeForbidden || got.Reason != "Use the OpenAbstractions Panel for this." || len(asked) != 0 {
+		t.Fatalf("a caller without the right read %+v %v (%d asked)", got, err, len(asked))
+	}
+	got, err := operator.DeletePartial(head)
+	if err != nil || got.Outcome != operators.DeletePartialOutcomeForbidden || got.Reason != "Not deleted: you chose Not now." {
+		t.Fatalf("a refused DeletePartial read %+v %v", got, err)
+	}
+	label := rowFor(t, operator, head, "its label", func(r operators.DownloadRow) bool { return r.Label != "" }).Label
+	if len(asked) != 1 || !strings.HasPrefix(asked[0].Words, "delete the ") || !strings.HasSuffix(asked[0].Words, " kept from "+label+"'s download") || asked[0].Action != partialDeleteAction {
+		t.Fatalf("the question read %+v, want label %q", asked, label)
+	}
+	if row := rowFor(t, operator, head, "its row", func(r operators.DownloadRow) bool { return true }); row.PartialBytes != kept {
+		t.Fatalf("a refusal deleted bytes: %+v", row)
+	}
+	allow = true
+	grow = keptFile(t, root, kept)
+	if got, err := operator.DeletePartial(head); err != nil || got.Outcome != operators.DeletePartialOutcomeInUse || got.Reason == "" {
+		t.Fatalf("a delete past what was shown read %+v %v", got, err)
+	}
+	kept += 1 << 20
+	got, err = operator.DeletePartial(head)
+	if err != nil || got.Outcome != operators.DeletePartialOutcomeDeleted || got.Freed != kept {
+		t.Fatalf("the allowed DeletePartial read %+v %v", got, err)
+	}
+	if want := "delete the " + sizeWords(got.Freed) + " kept from "; len(asked) != 3 || !strings.HasPrefix(asked[2].Words, want) {
+		t.Fatalf("the question read %+v, want %q", asked, want)
+	}
+}
+
+// keptFile is the one file under root of size bytes: a download's partial.
+func keptFile(t *testing.T, root string, size int64) string {
+	t.Helper()
+	var found []string
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		if info, err := d.Info(); err == nil && info.Size() == size {
+			found = append(found, path)
+		}
+		return nil
+	})
+	if err != nil || len(found) != 1 {
+		t.Fatalf("files of %d bytes under the root: %v %v", size, found, err)
+	}
+	return found[0]
 }

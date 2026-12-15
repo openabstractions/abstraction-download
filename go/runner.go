@@ -8,6 +8,7 @@ import (
 	"hash"
 	"hash/fnv"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -314,7 +315,11 @@ func (r *Runner) Run(ctx context.Context, id string) error {
 	if scoped, ok := holder.(interface{ ForOperation(string) job.Holder }); ok {
 		holder = scoped.ForOperation(rec.ID)
 	}
-	defer job.KeepAwakeVia(holder, r.Store, rec).Release()
+	awake := job.KeepAwakeVia(holder, r.Store, rec)
+	defer awake.Release()
+	if why := awake.Why(); why != nil && !errors.Is(why, job.ErrNoLease) {
+		slog.Warn("download: keep-awake refused; the PC may sleep during this download", "job", rec.ID, "app", rec.Lease.Owner, "reason", why)
+	}
 
 	defer r.forgetJob(id)
 	// The job's live rate is measured from its bytes, and the host waits

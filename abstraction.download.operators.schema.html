@@ -29,11 +29,11 @@
 <li>Argument 1: <code>string</code> <code>operation_id</code> (required; length 1..256 UTF-8 bytes; pattern no_control; refusal <code>bad_value</code>, including zero/false/empty)</li>
 </ul>
 <p>Start the unit&#39;s cancelled or failed downloads again as new jobs in the same owner&#39;s scope, each continuing from the proven bytes its predecessor kept. The unit is reached under CancelOperation&#39;s id rules. Each successor records abstraction.download/restarted@1 naming the job it continues. Its sources are tried in the order any download&#39;s are, the person&#39;s download archive first. A cancelled download starts again only through this call. Gated by abstraction.download/operation.restart on resource abstraction.download/operator@1 before any record is read (DL-O5).</p>
-<h3><code>RestartOperation</code></h3><p><code>request-response</code> <code>RestartResult</code></p><ul>
+<h3><code>RestartOperation</code></h3><p><code>request-response</code> <code>RestartResult</code> · idempotent</p><ul>
 <li>Argument 1: <code>string</code> <code>operation_id</code> (required; length 1..256 UTF-8 bytes; pattern no_control; refusal <code>bad_value</code>, including zero/false/empty)</li>
 </ul>
 <p>Delete the bytes and checkpoints the unit&#39;s ended downloads keep in OA&#39;s work folder. A partial beside an application&#39;s own destination is the application&#39;s and stays. A later RestartOperation starts from the archive or from zero. Gated by abstraction.download/partial.delete on resource abstraction.download/operator@1 before any record is read (DL-O7).</p>
-<h3><code>DeletePartial</code></h3><p><code>request-response</code> <code>DeletePartialResult</code></p><ul>
+<h3><code>DeletePartial</code></h3><p><code>request-response</code> <code>DeletePartialResult</code> · idempotent</p><ul>
 <li>Argument 1: <code>string</code> <code>operation_id</code> (required; length 1..256 UTF-8 bytes; pattern no_control; refusal <code>bad_value</code>, including zero/false/empty)</li>
 </ul>
 <h2 id="encoding">Encoding <span class="tag">[DEF-E1]</span></h2>

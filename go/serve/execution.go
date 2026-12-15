@@ -141,6 +141,10 @@ type HTTPExecution struct {
 	// the disk's floor (DL-R45). The adaptive job pool falls back to its
 	// least size near the floor [DL-R58]. Nil never does.
 	SpaceAboveFloor func(folder string) (int64, bool)
+	// WakeLeases is the resource service of the runtime that runs this
+	// execution, which holds the machine awake for each job's owner. Nil
+	// uses the service the process environment or the installation names.
+	WakeLeases wake.Leases
 	// AccountKeys gives the archive key of a job owner's account, which tags
 	// the credential bounds the archive keeps [DL-R54]. Nil uses the
 	// runtime's own account key (download.LocalAccountKey); the machine
@@ -157,6 +161,11 @@ type HTTPExecution struct {
 	// Raises keeps the person's raises until their records carry them
 	// (DL-O3). Nil refuses a raise as unavailable.
 	Raises *download.Raises
+	// Confirm holds an act that cannot be undone for the person's one
+	// question on the caller's route and runs perform at most once when it
+	// may go on. An error is the refusal's reason, as the caller
+	// reads it. Nil performs at once.
+	Confirm func(ctx context.Context, peer *identity.Peer, caller *acceptanceprovider.AuthenticatedSubject, act HeldAct, perform func(context.Context) any) (any, error)
 	// AppTitle is the applications directory's display title for a
 	// program, for the download operator's rows (DL-O2). Nil names each
 	// program by its file's base name.
@@ -358,7 +367,7 @@ func (e HTTPExecution) serveWithLookup(ctx context.Context, store job.Store, loo
 	}
 	network, stop := servedNetwork(ctx, open)
 	defer stop()
-	return serveExecutionArchived(ctx, store, e.OnError, nil, httpTerminal, e.Credentials, network, lookup, e.Archive, e.Classes, e.Live, e.Raises, e.Proven, e.OwnRequest, e.ClassifyModelMember, e.AccountKeys, e.SpaceAboveFloor, e.CheckWriteSpace)
+	return serveExecutionArchived(ctx, store, e.OnError, nil, httpTerminal, e.Credentials, network, operationWake{lookup: lookup, leases: e.WakeLeases}, e.Archive, e.Classes, e.Live, e.Raises, e.Proven, e.OwnRequest, e.ClassifyModelMember, e.AccountKeys, e.SpaceAboveFloor, e.CheckWriteSpace)
 }
 
 func (e HTTPExecution) ServeWithSubjectLookup(ctx context.Context, store job.Store, lookup acceptanceprovider.SubjectLookup) error {
@@ -389,18 +398,19 @@ func serveExecutionWith(ctx context.Context, store job.Store, onError func(error
 }
 
 func serveExecutionWithLookup(ctx context.Context, store job.Store, onError func(error), delegates []download.Delegator, terminal func(error) bool, applier CredentialApplier, network netcost.Source, lookup acceptanceprovider.SubjectLookup) error {
-	return serveExecutionArchived(ctx, store, onError, delegates, terminal, applier, network, lookup, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	return serveExecutionArchived(ctx, store, onError, delegates, terminal, applier, network, operationWake{lookup: lookup}, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 }
 
-func serveExecutionArchived(ctx context.Context, store job.Store, onError func(error), delegates []download.Delegator, terminal func(error) bool, applier CredentialApplier, network netcost.Source, lookup acceptanceprovider.SubjectLookup, archive download.DownloadArchive, classes *download.Classes, live *download.LiveDownloads, raises *download.Raises, proven func(download.ProvenDelivery), own func(account, program string) bool, modelMember func(context.Context, string, download.Artifact) (download.ModelArchiveMember, error), keys func(identity.Subject) ([]byte, bool), above func(string) (int64, bool), space ...func(string, int64) error) error {
+func serveExecutionArchived(ctx context.Context, store job.Store, onError func(error), delegates []download.Delegator, terminal func(error) bool, applier CredentialApplier, network netcost.Source, wakeBy operationWake, archive download.DownloadArchive, classes *download.Classes, live *download.LiveDownloads, raises *download.Raises, proven func(download.ProvenDelivery), own func(account, program string) bool, modelMember func(context.Context, string, download.Artifact) (download.ModelArchiveMember, error), keys func(identity.Subject) ([]byte, bool), above func(string) (int64, bool), space ...func(string, int64) error) error {
 	runner := download.NewRunner(store, "service-"+job.NewID())
+	lookup := wakeBy.lookup
 	if len(space) != 0 {
 		runner.CheckWriteSpace = space[0]
 	}
 	runner.SpaceAboveFloor = above
 	// Served work always needs its retained owner. A missing/legacy journal
 	// holds no wake; it never substitutes this runtime's principal.
-	runner.Wake = operationWake{lookup: lookup}
+	runner.Wake = wakeBy
 	runner.Terminal = terminal
 	// A service profile with its own terminal policy, and delegated execution
 	// relaying a receiving service's refusal, also report typed causes.
@@ -499,6 +509,7 @@ type noExecutionCredentials struct{}
 
 type operationWake struct {
 	lookup      acceptanceprovider.SubjectLookup
+	leases      wake.Leases
 	operationID string
 }
 
@@ -512,7 +523,7 @@ func (w operationWake) Hold(who, why string) (job.Held, error) {
 	if err != nil || !found || subject == nil {
 		return nil, errors.New("download wake: authenticated job owner unavailable")
 	}
-	return (wake.Holder{Subject: &rights.Subject{Account: subject.Account, Program: subject.Program}}).Hold(who, why)
+	return (wake.Holder{Client: w.leases, Subject: &rights.Subject{Account: subject.Account, Program: subject.Program}}).Hold(who, why)
 }
 
 func (noExecutionCredentials) Lookup(string, string) (map[string]string, bool) { return nil, false }

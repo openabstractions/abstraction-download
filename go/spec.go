@@ -455,6 +455,11 @@ func linkedOut(root, resolved string) bool {
 	}
 	inside, err := withinRoot(resolved, root)
 	if err != nil {
+		// A volume that did not answer counts as outside: the filesystem
+		// could not confirm the path stays inside.
+		if errors.Is(err, identity.ErrLocalityUnknown) {
+			return true
+		}
 		return !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, identity.ErrNotLocalPath)
 	}
 	return !inside

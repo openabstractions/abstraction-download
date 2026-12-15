@@ -19,14 +19,14 @@
       "contract": "abstraction.download/operator@1",
       "idempotency_key": "",
       "method": "RestartOperation",
-      "trait": ""
+      "trait": "idempotent"
     },
     {
       "class": "effect",
       "contract": "abstraction.download/operator@1",
       "idempotency_key": "",
       "method": "DeletePartial",
-      "trait": ""
+      "trait": "idempotent"
     }
   ]
 }
