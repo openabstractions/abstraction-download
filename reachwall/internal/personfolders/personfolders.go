@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -134,6 +135,10 @@ func Enter() (string, error) {
 	if err != nil {
 		return "", err
 	}
+	person, err = resolveTemp(person)
+	if err != nil {
+		return "", errors.Join(err, os.RemoveAll(person))
+	}
 	moved := under(person)
 	moved[marker] = person
 	if err := makeFolders(person); err != nil {
@@ -146,6 +151,31 @@ func Enter() (string, error) {
 	}
 	made = person
 	return person, nil
+}
+
+// resolveTemp names the temporary folder by its resolved spelling in every
+// environment variable that names it, and returns the resolved person: on
+// Windows without short 8.3 components, and on macOS through /private rather
+// than the /var link. A temporary folder with no other spelling is unchanged.
+func resolveTemp(person string) (string, error) {
+	resolved, err := filepath.EvalSymlinks(person)
+	if err != nil {
+		return person, err
+	}
+	before, after := filepath.Dir(person), filepath.Dir(resolved)
+	if before == after {
+		return resolved, nil
+	}
+	for _, entry := range os.Environ() {
+		name, value, ok := strings.Cut(entry, "=")
+		if !ok || filepath.Clean(value) != before {
+			continue
+		}
+		if err := os.Setenv(name, after); err != nil {
+			return resolved, err
+		}
+	}
+	return resolved, nil
 }
 
 // TempDir is t.TempDir by its resolved spelling, the one code under test

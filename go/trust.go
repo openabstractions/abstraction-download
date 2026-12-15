@@ -48,7 +48,7 @@ func (h HTTP) do(hreq *http.Request, reach Reach, supplied map[string]string) (*
 		}
 	}
 	hop := credentialHops(hreq.Context())
-	var credentialNames []string
+	credentialNames := map[string]bool{}
 	bound := origin(hreq.URL)
 	if hop != nil {
 		if !CredentialTransport(hreq.URL) {
@@ -69,7 +69,9 @@ func (h HTTP) do(hreq *http.Request, reach Reach, supplied map[string]string) (*
 			}
 		}
 		hop.initialSent = true
-		credentialNames = append(credentialNames, hop.applied...)
+		for _, name := range hop.applied {
+			credentialNames[name] = true
+		}
 	}
 	c := *h.client()
 	// Every hop waits at its host's gate and holds one of its host's
@@ -80,7 +82,7 @@ func (h HTTP) do(hreq *http.Request, reach Reach, supplied map[string]string) (*
 		if hop == nil {
 			return credentialIdentity{}
 		}
-		for _, name := range credentialNames {
+		for name := range credentialNames {
 			if req.Header.Get(name) != "" {
 				return hop.identity
 			}
@@ -103,10 +105,12 @@ func (h HTTP) do(hreq *http.Request, reach Reach, supplied map[string]string) (*
 			}
 		}
 		if hop != nil {
-			for _, name := range credentialNames {
+			// Go copies the first request's headers again on every redirect, so
+			// every name a credential ever used is deleted on every hop, not only
+			// the names applied on the hop before.
+			for name := range credentialNames {
 				to.Header.Del(name)
 			}
-			credentialNames = nil
 			// A hop to another origin goes without the credential, as curl
 			// without --location-trusted and browsers drop Authorization; an
 			// http hop is another origin [DL-K5].
@@ -117,7 +121,7 @@ func (h HTTP) do(hreq *http.Request, reach Reach, supplied map[string]string) (*
 				}
 				for name, value := range applied {
 					to.Header.Set(name, value)
-					credentialNames = append(credentialNames, name)
+					credentialNames[name] = true
 				}
 			}
 		}

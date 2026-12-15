@@ -143,13 +143,13 @@ func (n *nlm) run(started chan<- error) {
 	n.hub = newHub(classify(flags))
 
 	var container *comObject
-	if hr := manager.call(vtQueryInterface, uintptr(unsafe.Pointer(&iidIConnectionPointContainer)), uintptr(unsafe.Pointer(&container))); failed(hr) {
+	if hr := manager.call(vtQueryInterface, uintptr(unsafe.Pointer(&iidIConnectionPointContainer)), uintptr(unsafe.Pointer(&container))); failed(hr) || container == nil {
 		started <- fmt.Errorf("%w: IConnectionPointContainer: HRESULT 0x%08x", ErrUnavailable, uint32(hr))
 		return
 	}
 	defer container.call(vtRelease)
 	var point *comObject
-	if hr := container.call(vtFindConnectionPoint, uintptr(unsafe.Pointer(&iidINetworkCostManagerEvents)), uintptr(unsafe.Pointer(&point))); failed(hr) {
+	if hr := container.call(vtFindConnectionPoint, uintptr(unsafe.Pointer(&iidINetworkCostManagerEvents)), uintptr(unsafe.Pointer(&point))); failed(hr) || point == nil {
 		started <- fmt.Errorf("%w: cost events: HRESULT 0x%08x", ErrUnavailable, uint32(hr))
 		return
 	}

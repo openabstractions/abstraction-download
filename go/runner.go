@@ -555,6 +555,9 @@ func (r *Runner) run(ctx context.Context, rec *job.Record, epoch int64) error {
 	if managedSink(rec, spec) {
 		r.workFolder.Store(filepath.Dir(partial))
 	}
+	if err := r.adoptEndedPartial(ctx, rec, spec, epoch, partial); err != nil {
+		return err
+	}
 	spaceCheck := r.managedSpaceCheck(rec, spec)
 	if spaceCheck != nil {
 		have, err := resumable(rec, partial)
