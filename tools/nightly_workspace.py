@@ -31,8 +31,10 @@ import argparse
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 ORG = 'github.com/openabstractions/'
@@ -64,18 +66,44 @@ def head_subject(directory):
     return result.stdout.strip() if result.returncode == 0 else ''
 
 
-def checkout(repo, branch, root, clone, nightly=None, subject=None):
+NIGHTLY_DATE = re.compile(r'nightly (\d{4}-\d{2}-\d{2})$')
+
+
+def earlier_nightly(found, nightly):
+    """True when subject found names a nightly dated before the nightly subject."""
+    a, b = NIGHTLY_DATE.search(found or ''), NIGHTLY_DATE.search(nightly or '')
+    return bool(a and b and a.group(1) < b.group(1))
+
+
+def remove_clone(target):
+    """Remove a clone; Git on Windows leaves its pack files read-only."""
+    def writable(function, path, _):
+        os.chmod(path, stat.S_IWRITE)
+        function(path)
+    shutil.rmtree(target, onerror=writable)
+
+
+def checkout(repo, branch, root, clone, nightly=None, subject=None, deadline=None, sleep=None, clock=None):
     """Check repo out under root at branch, or at main when branch is absent
     or, with nightly set, when its head subject is another nightly's.
+    The evening pushes one repository after another and each push starts its
+    CI at once, so a sibling whose branch still holds an earlier nightly is
+    cloned again until deadline (a clock() value) passes.
     Returns the ref used."""
     target = root / repo
     if target.is_dir():
         return None
     url = 'https://' + ORG + repo
-    if clone(['git', 'clone', '-q', '--depth', '1', '--branch', branch, url, str(target)]) == 0:
-        if not nightly or (subject or head_subject)(target) == nightly:
+    clock, sleep = clock or time.monotonic, sleep or time.sleep
+    while clone(['git', 'clone', '-q', '--depth', '1', '--branch', branch, url, str(target)]) == 0:
+        found = (subject or head_subject)(target) if nightly else None
+        if not nightly or found == nightly:
             return branch
-        shutil.rmtree(target)
+        remove_clone(target)
+        if deadline is None or clock() >= deadline or not earlier_nightly(found, nightly):
+            break
+        print('nightly_workspace: %s %s holds %r; waiting for %r' % (repo, branch, found, nightly), file=sys.stderr)
+        sleep(min(15, max(0.0, deadline - clock())))
     if clone(['git', 'clone', '-q', '--depth', '1', url, str(target)]) != 0:
         raise SystemExit('nightly_workspace: cannot check out ' + url)
     return 'main'
@@ -104,7 +132,8 @@ def owning_module(repo_dir, sub):
     return None
 
 
-def workspace(module_dir, branch, workdir, clone=None, root=None, nightly=None, subject=None):
+def workspace(module_dir, branch, workdir, clone=None, root=None, nightly=None, subject=None, deadline=None,
+              sleep=None, clock=None):
     """Write workdir/go.work and return (path, {repo: ref}).
 
     The workspace holds every sibling module the module needs: those its go.mod files require and
@@ -116,6 +145,8 @@ def workspace(module_dir, branch, workdir, clone=None, root=None, nightly=None, 
     workdir.mkdir(parents=True, exist_ok=True)
     own = module_dir / 'go.mod'
     own_path = re.search(r'^module\s+(\S+)', own.read_text(encoding='utf-8'), re.M).group(1)
+    own_repo, own_sub = split_module(own_path)
+    own_root = module_dir.joinpath(*['..'] * len([p for p in own_sub.split('/') if p])).resolve()
     uses, refs, seen = [module_dir], {}, {own_path}
     queue = [(p, True) for p in requires(own)] + [(p, False) for p in sorted(imports(module_dir))]
     while queue:
@@ -126,9 +157,12 @@ def workspace(module_dir, branch, workdir, clone=None, root=None, nightly=None, 
         if path.startswith(own_path + '/'):
             # A package of this checkout, or a module nested in it, such as abstraction-rights/go's refusal module.
             base, sub = module_dir, path[len(own_path) + 1:]
+        elif split_module(path)[0] == own_repo:
+            # Another module of this checkout, such as abstraction-facade/go's go-core.
+            base, sub = own_root, split_module(path)[1]
         else:
             repo, sub = split_module(path)
-            ref = checkout(repo, branch, root, clone, nightly, subject)
+            ref = checkout(repo, branch, root, clone, nightly, subject, deadline, sleep, clock)
             if ref:
                 refs[repo] = ref
             base = root / repo
@@ -159,6 +193,8 @@ def use_path(directory, workdir):
         return directory.as_posix()
 
 
+# The evening pushes 25 repositories about 13 seconds apart; ten minutes covers the batch.
+SIBLING_WAIT_SECONDS = 600
 NIGHTLY = ('refs/heads/release_candidate', 'refs/heads/release/nightly-')
 
 
@@ -240,7 +276,7 @@ def tags_step(module_dir, names, environ=None):
     return 0
 
 
-def github_step(module_dir, environ=None, clone=None, download=None, subject=None):
+def github_step(module_dir, environ=None, clone=None, download=None, subject=None, sleep=None, clock=None):
     """The workflow step: siblings beside the repository on every ref; a
     nightly ref also gets its sibling workspace through GITHUB_ENV; every
     other ref keeps the module's pinned set and records its go.sum rows."""
@@ -253,8 +289,11 @@ def github_step(module_dir, environ=None, clone=None, download=None, subject=Non
         return None
     branch = ref[len('refs/heads/'):]
     nightly = (subject or head_subject)(Path(environ['GITHUB_WORKSPACE']))
+    # The wait for siblings the evening has not pushed yet comes from the workflow.
+    wait = float(environ.get('NIGHTLY_SIBLING_WAIT_SECONDS') or SIBLING_WAIT_SECONDS)
+    clock = clock or time.monotonic
     work, refs = workspace(module_dir, branch, Path(environ['RUNNER_TEMP']) / 'nightly', clone, root=beside,
-                           nightly=nightly, subject=subject)
+                           nightly=nightly, subject=subject, deadline=clock() + wait, sleep=sleep, clock=clock)
     with open(environ['GITHUB_ENV'], 'a', encoding='utf-8', newline='\n') as env:
         env.write('GOWORK=%s\n' % work)
     with open(environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8', newline='\n') as summary:

@@ -148,6 +148,22 @@ func Enter() (string, error) {
 	return person, nil
 }
 
+// TempDir is t.TempDir by its resolved spelling, the one code under test
+// keeps: on Windows without short 8.3 components, and on macOS through
+// /private rather than the /var link.
+func TempDir(t interface {
+	TempDir() string
+	Fatal(...any)
+	Helper()
+}) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
 // keepToolchain names the toolchains' folders explicitly before the per-user
 // variables move. A folder this account cannot resolve stays unnamed, and
 // the toolchain derives it as before.

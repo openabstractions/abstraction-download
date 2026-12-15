@@ -180,7 +180,7 @@ func segmentLimit(serving []rangeSource) int {
 	return min(segmentsMax, HostConnections*max(1, len(hosts)))
 }
 
-// segmentControl measures the bytes landed each window and moves the count:
+// segmentControl measures the rate landed each window and moves the count:
 // up by one while the rate rises by segmentGain percent, back by one when the
 // last step did not, and then it holds. spawn starts n more connections.
 func segmentControl(done <-chan struct{}, window time.Duration, moved *atomic.Int64, s *segmenter, start, limit int, spawn func(n int)) {
@@ -192,6 +192,7 @@ func segmentControl(done <-chan struct{}, window time.Duration, moved *atomic.In
 	defer t.Stop()
 	var before int64
 	var rate int64
+	last := time.Now()
 	for {
 		select {
 		case <-done:
@@ -199,7 +200,12 @@ func segmentControl(done <-chan struct{}, window time.Duration, moved *atomic.In
 		case <-t.C:
 		}
 		now := moved.Load()
-		got := now - before
+		// The rate is per second of the time that passed: a busy machine
+		// delivers ticks late, and a late tick's window holds more bytes.
+		at := time.Now()
+		elapsed := at.Sub(last)
+		last = at
+		got := int64(float64(now-before) / max(elapsed.Seconds(), 1e-9))
 		before = now
 		switch {
 		case rate == 0:
