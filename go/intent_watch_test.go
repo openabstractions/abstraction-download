@@ -212,3 +212,56 @@ func TestResumeWaitClaimsAtTheLeaseExpiry(t *testing.T) {
 		t.Fatal("the worker never ended")
 	}
 }
+
+// The watch judges the lease on the store's clock. A store whose clock runs
+// an hour behind the wall clock holds a lease the wall clock calls lapsed,
+// and the run hears its pause; once the store's clock passes the expiry, the
+// watch fences the run.
+func TestRunIntentJudgesTheLeaseOnTheStoresClock(t *testing.T) {
+	store, err := job.NewFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var offset atomic.Int64
+	start := time.Now().Add(-time.Hour)
+	store.UseClock(func() time.Time { return start.Add(time.Duration(offset.Load())) })
+	source := mirrored(t, t.TempDir(), []byte("bytes"))
+	id, err := Submit(store, Spec{Sources: []Source{source}, Sink: Sink{Final: t.TempDir() + "/out.bin"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	held, err := store.Claim(id, "worker@host:1", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := NewRunner(store, "worker@host:1")
+
+	asked := make(chan job.Want, 1)
+	finish := r.watchRunIntent(t.Context(), id, held.Lease.Epoch, func(w job.Want) { asked <- w }, func() {})
+	if _, err := store.SetIntent(id, job.WantPause, "a-person"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case w := <-asked:
+		if w != job.WantPause {
+			t.Fatalf("intent %s, want pause", w)
+		}
+	case <-t.Context().Done():
+		t.Fatal("the pause did not reach the run")
+	}
+	if err := finish(); err != nil {
+		t.Fatalf("a lease the store holds was fenced: %v", err)
+	}
+
+	offset.Store(int64(2 * time.Minute))
+	cancelled := make(chan struct{})
+	finish = r.watchRunIntent(t.Context(), id, held.Lease.Epoch, func(job.Want) {}, func() { close(cancelled) })
+	select {
+	case <-cancelled:
+	case <-t.Context().Done():
+		t.Fatal("a lease lapsed on the store's clock was not fenced")
+	}
+	if err := finish(); !errors.Is(err, job.ErrLeaseExpiry) {
+		t.Fatalf("fence %v, want lease expiry", err)
+	}
+}

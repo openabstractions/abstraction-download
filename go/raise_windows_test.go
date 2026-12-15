@@ -76,6 +76,10 @@ func TestRaisesReaderKeepsRefusedStateUnread(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer windows.CloseHandle(blocker)
+	if f, err := os.Open(path); err == nil {
+		f.Close()
+		t.Skip("this process opens a file past a handle that shares nothing")
+	}
 	if _, err := readRaises(path); !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
 		t.Fatalf("the native read answered %v", err)
 	}

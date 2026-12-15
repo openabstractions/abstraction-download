@@ -4,21 +4,33 @@
 The release_candidate branch carries source whose sibling modules are not
 published yet. This writes a go.work that uses the module in MODULE_DIR and
 every openabstractions module it requires, directly or through a sibling,
-each checked out from its public repository at the same branch. A sibling
-that did not differ from public main has no nightly branch; its main is the
-nightly tree, and the summary names it.
+each checked out from its public repository at the same branch. The evening
+pushes the branch only to repositories that differ from public main, so a
+sibling's branch belongs to this nightly when its head carries the same
+commit subject as this repository's head ("OpenAbstractions nightly DATE").
+A sibling with no branch, or with a branch an earlier nightly left, takes
+main, which is the nightly tree; the summary names it.
 
 Usage: nightly_workspace.py MODULE_DIR BRANCH WORKDIR
        nightly_workspace.py --github MODULE_DIR
+       nightly_workspace.py --tags MODULE_DIR SIBLING...
 The first form prints the go.work path. The second is the one workflow step
 every build.yml runs: on a release_candidate ref it writes the workspace
 under RUNNER_TEMP, sets GOWORK for the later steps and lists the siblings in
-the step summary; on any other ref it does nothing. Needs git and network
-access to github.com.
+the step summary. On every ref the step checks the siblings out beside the
+repository, as the private workspace holds them, for the tests that read a
+sibling's C++ headers or Python packages: on a nightly ref at the nightly
+branch, on any other ref at the release tag of the version go.mod requires.
+Needs git and network access to github.com. The third form prints NAME=TAG
+for each named sibling (abstraction-NAME), the release tag of the version
+MODULE_DIR/go.mod requires, and appends the lines to GITHUB_OUTPUT when it
+is set; a sibling go.mod does not require, or requires at a pseudo-version,
+fails it.
 """
 import argparse
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -46,15 +58,24 @@ def split_module(path):
     return repo, sub
 
 
-def checkout(repo, branch, root, clone):
-    """Check repo out under root at branch, or at main when branch is absent.
+def head_subject(directory):
+    """The subject of the commit checked out in directory, or '' when git cannot read it."""
+    result = subprocess.run(['git', '-C', str(directory), 'log', '-1', '--format=%s'], capture_output=True, text=True)
+    return result.stdout.strip() if result.returncode == 0 else ''
+
+
+def checkout(repo, branch, root, clone, nightly=None, subject=None):
+    """Check repo out under root at branch, or at main when branch is absent
+    or, with nightly set, when its head subject is another nightly's.
     Returns the ref used."""
     target = root / repo
     if target.is_dir():
         return None
     url = 'https://' + ORG + repo
     if clone(['git', 'clone', '-q', '--depth', '1', '--branch', branch, url, str(target)]) == 0:
-        return branch
+        if not nightly or (subject or head_subject)(target) == nightly:
+            return branch
+        shutil.rmtree(target)
     if clone(['git', 'clone', '-q', '--depth', '1', url, str(target)]) != 0:
         raise SystemExit('nightly_workspace: cannot check out ' + url)
     return 'main'
@@ -83,15 +104,16 @@ def owning_module(repo_dir, sub):
     return None
 
 
-def workspace(module_dir, branch, workdir, clone=None):
+def workspace(module_dir, branch, workdir, clone=None, root=None, nightly=None, subject=None):
     """Write workdir/go.work and return (path, {repo: ref}).
 
     The workspace holds every sibling module the module needs: those its go.mod files require and
     those its Go files import, which a workspace module may do without a require line."""
     clone = clone or (lambda argv: subprocess.run(argv).returncode)
     module_dir, workdir = Path(module_dir).resolve(), Path(workdir).resolve()
-    root = workdir / 'siblings'
+    root = Path(root).resolve() if root else workdir / 'siblings'
     root.mkdir(parents=True, exist_ok=True)
+    workdir.mkdir(parents=True, exist_ok=True)
     own = module_dir / 'go.mod'
     own_path = re.search(r'^module\s+(\S+)', own.read_text(encoding='utf-8'), re.M).group(1)
     uses, refs, seen = [module_dir], {}, {own_path}
@@ -106,7 +128,7 @@ def workspace(module_dir, branch, workdir, clone=None):
             base, sub = module_dir, path[len(own_path) + 1:]
         else:
             repo, sub = split_module(path)
-            ref = checkout(repo, branch, root, clone)
+            ref = checkout(repo, branch, root, clone, nightly, subject)
             if ref:
                 refs[repo] = ref
             base = root / repo
@@ -154,17 +176,85 @@ def record_sums(module_dir, download=None):
         raise SystemExit('nightly_workspace: go mod download failed in %s' % module_dir)
 
 
-def github_step(module_dir, environ=None, clone=None, download=None):
-    """The workflow step: a nightly ref gets its sibling workspace through
-    GITHUB_ENV; every other ref keeps the module's pinned set and records
-    its go.sum rows."""
+PSEUDO = re.compile(r'\d{14}-[0-9a-f]{12}$')
+REQUIRE_VERSION = re.compile(r'^\s*(?:require\s+)?github\.com/openabstractions/(abstraction-[a-z0-9-]+)(?:/(\S+))?\s+(v\S+)', re.M)
+
+
+def released_tags(go_mod):
+    """{repository: tag} of each sibling go_mod requires: go/vX for a module
+    under go/, vX for a root module, SUB/vX for another nested module, the
+    first of these that the repository's requirements name."""
+    tags, ranks = {}, {}
+    for repo, sub, version in REQUIRE_VERSION.findall(Path(go_mod).read_text(encoding='utf-8')):
+        rank, tag = (0, 'go/' + version) if sub == 'go' else (1, version) if not sub else (2, sub + '/' + version)
+        if repo not in ranks or rank < ranks[repo]:
+            tags[repo], ranks[repo] = tag, rank
+    return tags
+
+
+def released_siblings(module_dir, root, clone=None):
+    """Check out beside the repository each sibling module_dir/go.mod requires,
+    at the release tag of the required version. Returns {repo: tag}."""
+    clone = clone or (lambda argv: subprocess.run(argv).returncode)
+    root = Path(root)
+    go_mod = Path(module_dir) / 'go.mod'
+    own, _ = split_module(re.search(r'^module\s+(\S+)', go_mod.read_text(encoding='utf-8'), re.M).group(1))
+    refs = {}
+    for repo, tag in sorted(released_tags(go_mod).items()):
+        target = root / repo
+        if repo == own or target.is_dir():
+            continue
+        if PSEUDO.search(tag):
+            raise SystemExit('nightly_workspace: %s %s is a pseudo-version, not a released tag' % (repo, tag))
+        if clone(['git', 'clone', '-q', '--depth', '1', '--branch', tag, 'https://' + ORG + repo, str(target)]) != 0:
+            raise SystemExit('nightly_workspace: cannot check out %s at %s' % (repo, tag))
+        refs[repo] = tag
+    return refs
+
+
+def sibling_tags(module_dir, names):
+    """(lines, problems): NAME=TAG for each sibling in names, and why any has no released tag."""
+    tags = released_tags(Path(module_dir) / 'go.mod')
+    lines, problems = [], []
+    for name in names:
+        tag = tags.get(name, '')
+        if not tag:
+            problems.append('%s is not required by %s/go.mod; declare its released version there' % (name, module_dir))
+        elif PSEUDO.search(tag):
+            problems.append('%s %s is a pseudo-version, not a released tag' % (name, tag))
+        lines.append('%s=%s' % (name[len('abstraction-'):], tag))
+    return lines, problems
+
+
+def tags_step(module_dir, names, environ=None):
+    """The --tags form; returns the exit code."""
+    environ = os.environ if environ is None else environ
+    lines, problems = sibling_tags(module_dir, names)
+    if problems:
+        print('FAIL ' + '\nFAIL '.join(problems), file=sys.stderr)
+        return 1
+    if environ.get('GITHUB_OUTPUT'):
+        with open(environ['GITHUB_OUTPUT'], 'a', encoding='utf-8', newline='\n') as output:
+            output.write(''.join(line + '\n' for line in lines))
+    print('\n'.join(lines))
+    return 0
+
+
+def github_step(module_dir, environ=None, clone=None, download=None, subject=None):
+    """The workflow step: siblings beside the repository on every ref; a
+    nightly ref also gets its sibling workspace through GITHUB_ENV; every
+    other ref keeps the module's pinned set and records its go.sum rows."""
     environ = os.environ if environ is None else environ
     ref = environ.get('GITHUB_REF', '')
+    beside = Path(environ['GITHUB_WORKSPACE']).resolve().parent
     if not ref.startswith(NIGHTLY):
         record_sums(module_dir, download)
+        released_siblings(module_dir, beside, clone)
         return None
     branch = ref[len('refs/heads/'):]
-    work, refs = workspace(module_dir, branch, Path(environ['RUNNER_TEMP']) / 'nightly', clone)
+    nightly = (subject or head_subject)(Path(environ['GITHUB_WORKSPACE']))
+    work, refs = workspace(module_dir, branch, Path(environ['RUNNER_TEMP']) / 'nightly', clone, root=beside,
+                           nightly=nightly, subject=subject)
     with open(environ['GITHUB_ENV'], 'a', encoding='utf-8', newline='\n') as env:
         env.write('GOWORK=%s\n' % work)
     with open(environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8', newline='\n') as summary:
@@ -175,6 +265,11 @@ def github_step(module_dir, environ=None, clone=None, download=None):
 
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    if len(argv) > 1 and argv[1] == '--tags':
+        if len(argv) < 3:
+            print(__doc__, file=sys.stderr)
+            return 2
+        return tags_step(argv[2], argv[3:])
     parser.add_argument('--github', action='store_true', help='run as the workflow step for MODULE_DIR')
     parser.add_argument('module_dir')
     parser.add_argument('branch', nargs='?')
