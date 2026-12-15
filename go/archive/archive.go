@@ -652,9 +652,38 @@ func probeWithin(ctx context.Context, stat func(string) (os.FileInfo, error), pa
 	case r := <-done:
 		return r.info, r.err
 	case <-timer.C:
-		return nil, errSlow
 	case <-ctx.Done():
-		return nil, errSlow
+	}
+	awaitFolderAnswer()
+	go func() {
+		<-done
+		folderAnswered()
+	}()
+	return nil, errSlow
+}
+
+// folderStat reads the archive folder before a write-back copy; tests
+// replace it.
+var folderStat = os.Stat
+
+// archiveFolderSlow marks a write-back that stopped on a folder that did not
+// answer in time. The late answer of that probe, or of any later one,
+// resumes it.
+var archiveFolderSlow atomic.Bool
+
+// awaitFolderAnswer marks a probe that did not answer in time, before its
+// late answer can arrive.
+func awaitFolderAnswer() {
+	if !archiveFolderSlow.Swap(true) {
+		logf("archive write-back waits for the folder to answer")
+	}
+}
+
+// folderAnswered resumes a write-back that waits for the folder.
+func folderAnswered() {
+	if archiveFolderSlow.CompareAndSwap(true, false) {
+		logf("archive write-back resumes: the folder answered")
+		resumeWriteBack()
 	}
 }
 
@@ -1529,6 +1558,13 @@ func settingReadable() {
 		return
 	}
 	logf("archive write-back resumes: the download archive folder setting was read")
+	resumeWriteBack()
+}
+
+// resumeWriteBack makes a running writer take one more pass, or starts the
+// writer on its own goroutine: the caller may hold the queue's or the
+// observer's lock.
+func resumeWriteBack() {
 	w := &writes
 	w.mu.Lock()
 	if w.running {
@@ -1737,7 +1773,7 @@ func writeEntryWith(source, folder, sha string, size int64, app string, bounds [
 	case !errors.Is(err, os.ErrNotExist):
 		return err
 	}
-	if !Reachable(folder) {
+	if info, err := probeWithin(ctx, folderStat, folder); err != nil || !info.IsDir() {
 		return errors.New("the folder is not reachable")
 	}
 	if reserve == nil {

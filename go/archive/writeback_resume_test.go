@@ -86,3 +86,64 @@ func TestContextSettingWithoutFreshServesModelAdmission(t *testing.T) {
 		t.Fatalf("model admission read %q known=%v from the account %v, want %q", got, known, source != nil, account)
 	}
 }
+
+// A folder that answers after the probe bound stops the write-back with the
+// copy queued. That late answer resumes it, and the entry lands without
+// another download.
+func TestWriteBackResumesWhenASlowFolderAnswers(t *testing.T) {
+	folder := fixture(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	if deadline, ok := t.Deadline(); ok {
+		ctx, cancel = context.WithDeadline(t.Context(), deadline.Add(-time.Second))
+	}
+	defer cancel()
+	savedStat, savedProbe, savedResume := folderStat, probeTimeout, resumedAfterRead
+	t.Cleanup(func() {
+		folderStat, probeTimeout, resumedAfterRead = savedStat, savedProbe, savedResume
+		archiveFolderSlow.Store(false)
+	})
+	release := make(chan struct{})
+	var held atomic.Bool
+	folderStat = func(path string) (os.FileInfo, error) {
+		if held.CompareAndSwap(false, true) {
+			<-release
+		}
+		return os.Stat(path)
+	}
+	probeTimeout = time.Millisecond
+	// Every probe of this copy has the short bound, and each late answer
+	// resumes the write-back again; the test waits for the entry.
+	settled := make(chan struct{}, 1)
+	resumedAfterRead = func() {
+		select {
+		case settled <- struct{}{}:
+		default:
+		}
+	}
+
+	body := bytes.Repeat([]byte("slow folder write-back "), 512)
+	w := wantOf(body)
+	entry := mustEntry(t, folder, w.SHA256)
+	Keep(putNamed(t, t.TempDir(), "download.bin", body), w.SHA256)
+	if _, err := os.Lstat(entry); !errors.Is(err, os.ErrNotExist) || !held.Load() {
+		t.Fatalf("the slow folder did not stop the copy: %v", err)
+	}
+	if n := queueLen(t); n != 1 {
+		t.Fatalf("the stopped write-back kept %d queued copies, want 1", n)
+	}
+
+	close(release)
+	for {
+		if _, err := os.Lstat(entry); err == nil {
+			break
+		}
+		select {
+		case <-settled:
+		case <-ctx.Done():
+			t.Fatal("the write-back did not resume when the folder answered")
+		}
+	}
+	if kept, err := os.ReadFile(entry); err != nil || !bytes.Equal(kept, body) {
+		t.Fatalf("the archive entry is not the download: %v", err)
+	}
+}
