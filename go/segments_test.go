@@ -31,6 +31,9 @@ type throttledRanges struct {
 	// firstAsked and firstServed are the length the request from byte 0
 	// asked for and the bytes it was handed.
 	firstAsked, firstServed atomic.Int64
+	// wrote, when set, receives the body offset and length of each write
+	// the client's connection accepted.
+	wrote func(at, n int64)
 }
 
 func (s *throttledRanges) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -82,6 +85,9 @@ func (s *throttledRanges) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.sent.Add(n)
+		if s.wrote != nil {
+			s.wrote(at, n)
+		}
 		sent += n
 		at += n
 	}
@@ -215,12 +221,33 @@ func TestTheSegmentCountGrowsToTheHostCap(t *testing.T) {
 }
 
 // A segmented transfer stopped part way keeps what each connection landed:
-// the next run fetches only the rest, within what was in flight since the
-// last persistence interval [DL-R34, DL-R55].
+// the next run fetches again only bytes the first run was sent before the
+// stop and had not saved, at most one persistence interval of each
+// connection [DL-R34, DL-R55]. Bytes the server writes after the stop, and
+// bytes past the end of a range the client cut, never reached the job and
+// are not counted as fetched again.
 func TestAStoppedSegmentedTransferKeepsWhatLanded(t *testing.T) {
 	body, digest := payload(t, minParallel)
 	const rate = 3 << 20
 	srv := &throttledRanges{body: body, rateFor: func(int64) int { return rate }}
+	// before marks each body byte the server wrote before the stop; again
+	// counts the bytes the resume is sent at marked offsets.
+	before := make([]bool, len(body))
+	var mu sync.Mutex
+	var stopped, resumed bool
+	var again int64
+	srv.wrote = func(at, n int64) {
+		mu.Lock()
+		defer mu.Unlock()
+		for i := at; i < at+n; i++ {
+			switch {
+			case resumed && before[i]:
+				again++
+			case !stopped && !resumed:
+				before[i] = true
+			}
+		}
+	}
 	server := httptest.NewServer(srv)
 	defer server.Close()
 	r, store, id := segmentJob(t, body, digest, server.URL+"/blob.bin")
@@ -229,6 +256,9 @@ func TestAStoppedSegmentedTransferKeepsWhatLanded(t *testing.T) {
 		for srv.sent.Load() < int64(len(body))/3 {
 			time.Sleep(10 * time.Millisecond)
 		}
+		mu.Lock()
+		stopped = true
+		mu.Unlock()
 		cancel()
 	}()
 	if err := r.Run(ctx, id); err == nil {
@@ -241,6 +271,9 @@ func TestAStoppedSegmentedTransferKeepsWhatLanded(t *testing.T) {
 	if rec.Progress.Done < int64(len(body))/4 {
 		t.Fatalf("the stopped run kept %d of the %d bytes it was sent", rec.Progress.Done, srv.sent.Load())
 	}
+	mu.Lock()
+	resumed = true
+	mu.Unlock()
 	if err := r.Run(context.Background(), id); err != nil {
 		t.Fatalf("resume: %v", err)
 	}
@@ -249,9 +282,12 @@ func TestAStoppedSegmentedTransferKeepsWhatLanded(t *testing.T) {
 	}
 	// Six connections at most, each losing at most one interval's bytes.
 	slack := int64(HostConnections) * rate * int64(r.PersistInterval) / int64(time.Second)
-	if extra := srv.sent.Load() - int64(len(body)); extra > slack+(1<<20) {
-		t.Fatalf("the resume fetched %d bytes again, past one interval of six connections (%d)", extra, slack)
+	mu.Lock()
+	defer mu.Unlock()
+	if again > slack {
+		t.Fatalf("the resume fetched %d bytes the stopped run was sent again, past one interval of six connections (%d)", again, slack)
 	}
+	t.Logf("fetched again %d of %d sent in all", again, srv.sent.Load()-int64(len(body)))
 }
 
 // The count is bounded by the per-host cap of each serving host, and by 16.
