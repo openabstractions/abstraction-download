@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -255,4 +256,26 @@ func (k *keeper) stop() error {
 	<-k.exited
 	k.cancel()
 	return k.fenced()
+}
+
+// FinishOutlastedSentence is the plain line for an attempt whose owner lost the
+// job's lease while working, which ends that attempt and starts another.
+const FinishOutlastedSentence = "The final check took longer than OpenAbstractions allowed; trying again"
+
+// StalledSentence is the plain line for an attempt that reported no progress
+// within the silence budget.
+const StalledSentence = "The download made no progress for several minutes; trying again"
+
+// PlainFailure is a closed plain line for a failure message whose cause the
+// runner knows, and "" for any other message.
+func PlainFailure(message string) string {
+	switch {
+	case message == StalledSentence, message == FinishOutlastedSentence:
+		return message
+	case strings.Contains(message, ErrStalled.Error()):
+		return StalledSentence
+	case strings.Contains(message, job.ErrLeaseExpiry.Error()), strings.Contains(message, job.ErrStaleEpoch.Error()):
+		return FinishOutlastedSentence
+	}
+	return ""
 }

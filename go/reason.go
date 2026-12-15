@@ -10,6 +10,13 @@ import (
 // (abstraction-job JOB-A21).
 const WaitPaused = "intent:paused"
 
+// WaitDelivery is a download whose every byte is in while it is checked and
+// placed. WaitDiskSpace is a finished transfer held until its disk has room.
+const (
+	WaitDelivery  = "delivery"
+	WaitDiskSpace = "disk:space"
+)
+
 // reasons are the plain words for the waiting words that carry no argument
 // (DL-O4).
 var reasons = map[string]string{
@@ -22,6 +29,8 @@ var reasons = map[string]string{
 	WaitingNetworkUnavailable: "Waiting for a network",
 	"dependency":              "Waiting for another job",
 	"group:staged":            "Waiting for the other files",
+	WaitDelivery:              "Checking",
+	WaitDiskSpace:             "Waiting for space",
 }
 
 // WaitingReason is the plain words for a waiting word at now, at most 64 bytes

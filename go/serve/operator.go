@@ -154,6 +154,9 @@ func (e HTTPExecution) downloadRow(u acceptanceprovider.KindUnit, now time.Time)
 		row.Waiting = word
 		break
 	}
+	if word := finishWaiting(u, len(unfinished) > 0); word != "" {
+		row.Waiting = word
+	}
 	row.Reason = download.WaitingReason(row.Waiting, now)
 	for _, n := range downloads {
 		if err := download.LastFailure(n.Record); err != nil {
@@ -164,6 +167,20 @@ func (e HTTPExecution) downloadRow(u acceptanceprovider.KindUnit, now time.Time)
 		}
 	}
 	row.Failure = rowFailure(u.Unit.Failure, row.Refusal)
+	var latest time.Time
+	for _, n := range downloads {
+		if t := n.Record.UpdatedAt.Time; t.After(latest) {
+			latest = t
+		}
+	}
+	if !latest.IsZero() {
+		row.UpdatedAt = latest.UTC().Format("2006-01-02T15:04:05.000000Z07:00")
+	}
+	if len(downloads) == 1 && downloads[0].Record.State == job.StateComplete {
+		if spec, err := download.SpecOf(downloads[0].Record); err == nil {
+			row.Digest = spec.Artifact.Digest
+		}
+	}
 	return row, true
 }
 
@@ -180,7 +197,9 @@ func rowFailure(f *api.WorkFailure, refusal string) *api.WorkFailure {
 	case refusal != "":
 		c.Message = download.EgressRefusalReason(refusal, f.Message)
 	case strings.HasPrefix(f.Message, "not enough disk space: "):
-		// DL-R45's message names sizes alone.
+		c.Message = plainDiskSpace(f.Message)
+	case download.PlainFailure(f.Message) != "":
+		c.Message = download.PlainFailure(f.Message)
 	default:
 		c.Message = "download attempt failed"
 		if f.Cause != "" {

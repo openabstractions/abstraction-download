@@ -824,19 +824,21 @@ var RaiseExtensions = []string{"abstraction.download/raised@1"}
 
 var RefusalRules = []string{"scheme", "credential", "redirect", "address", "local_network", "refused_host"}
 
-// One unit of work holding a download operation (DL-O2). Head, group, state,
+// One unit of work holding a download job (DL-O2). Head, group, state,
 // progress, complete, cancellation_requested, label and failure are the JOB-Y10
 // unit's. Application_title is the display title of the application that
 // submitted the unit, never a path, account or subject. Operations counts the
-// unit's download operations. Schedule_class is the highest class among its
+// unit's download jobs. Schedule_class is the highest class among its
 // unfinished downloads, and raised is true when the person raised it (DL-O3).
 // Paused is true when every unfinished download carries pause intent.
 // Bytes_per_second sums the DL-R59 rates of its transferring downloads;
 // seconds_left is its bytes left at that rate, zero when unknown. Waiting is
 // the first unfinished download's word with pool:ahead:<n> in full (DL-R60),
 // and reason its plain words (DL-O4). Refusal is the egress rule from
-// refusal_rules that failed the unit. A row carries no host, locator,
-// credential name, path, subject or account.
+// refusal_rules that failed the unit. Updated_at is when the unit last changed:
+// for a unit that ended, when it ended. Digest names the content of a unit that
+// holds one completed download. A row carries no host, locator, credential
+// name, path, subject or account.
 type DownloadRow struct {
 	Head                  string
 	Group                 bool
@@ -856,6 +858,8 @@ type DownloadRow struct {
 	Label                 string
 	Failure               *oaImported2
 	Refusal               string
+	UpdatedAt             string
+	Digest                string
 }
 
 // Rows of every caller scope's units that hold a download, each once at its
@@ -879,9 +883,10 @@ type DownloadPage struct {
 // <owner>/<name>; question the pending question's id; credential the
 // credential's name; retry_after_ms the earliest useful retry in milliseconds,
 // omitted when zero. Stop asking is denied with ask none. Current carriers
-// include config@2, messages@1, registry@3, endpoint@2 and chat@3, declared in
-// config.thrift, messages.thrift, registration.thrift and inference.thrift.
-// Other services adopt it in their scheduled versions.
+// include config@2, messages@1, registry@3, endpoint@2, chat@3 and models@1,
+// declared in config.thrift, messages.thrift, registration.thrift,
+// inference.thrift and models.thrift. Other services adopt it in their
+// scheduled versions.
 type EndpointRefusalDetail struct {
 	Source       EndpointRefusalSource
 	Decision     EndpointRefusalDecision
@@ -1023,6 +1028,14 @@ func encDownloadRow(out []byte, v *DownloadRow, depth int) []byte {
 	}
 	if n := len(v.Refusal); n > 32 {
 		panic(&Refusal{Word: "bad_value", Offset: 0})
+	}
+	if n := len(v.Digest); n > 135 {
+		panic(&Refusal{Word: "bad_value", Offset: 0})
+	}
+	for i := 0; i < len(v.Digest); i++ {
+		if c := v.Digest[i]; !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == ':' || c == '_' || c == '.' || c == '-') {
+			panic(&Refusal{Word: "bad_value", Offset: 0})
+		}
 	}
 	if !(v.State).Known() {
 		panic(&Refusal{Word: "bad_enum", Offset: 0})
@@ -1168,6 +1181,22 @@ func encDownloadRow(out []byte, v *DownloadRow, depth int) []byte {
 		out = esc(out, "refusal")
 		out = append(out, ':', ' ')
 		out = esc(out, v.Refusal)
+	}
+	if v.UpdatedAt != "" {
+		out = append(out, ',')
+		out = append(out, '\n')
+		out = pad(out, depth+1)
+		out = esc(out, "updated_at")
+		out = append(out, ':', ' ')
+		out = esc(out, writeTimestamp(v.UpdatedAt))
+	}
+	if v.Digest != "" {
+		out = append(out, ',')
+		out = append(out, '\n')
+		out = pad(out, depth+1)
+		out = esc(out, "digest")
+		out = append(out, ':', ' ')
+		out = esc(out, v.Digest)
 	}
 	out = append(out, '\n')
 	out = pad(out, depth)
@@ -2765,6 +2794,26 @@ func (r *reader) decodeDownloadRow() (*DownloadRow, error) {
 					return nil, err
 				}
 				v.Refusal = x
+			case "updated_at":
+				if seen&262144 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 262144
+				x, err := r.timestamp()
+				if err != nil {
+					return nil, err
+				}
+				v.UpdatedAt = x
+			case "digest":
+				if seen&524288 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 524288
+				x, err := r.str()
+				if err != nil {
+					return nil, err
+				}
+				v.Digest = x
 			default:
 				return nil, r.refuse("unknown_field")
 			}
@@ -2822,6 +2871,14 @@ func (r *reader) decodeDownloadRow() (*DownloadRow, error) {
 	}
 	if n := len(v.Refusal); n > 32 {
 		return nil, r.refuse("bad_value")
+	}
+	if n := len(v.Digest); n > 135 {
+		return nil, r.refuse("bad_value")
+	}
+	for i := 0; i < len(v.Digest); i++ {
+		if c := v.Digest[i]; !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == ':' || c == '_' || c == '.' || c == '-') {
+			return nil, r.refuse("bad_value")
+		}
 	}
 	if !(v.State).Known() {
 		return nil, r.refuse("bad_enum")
@@ -4346,7 +4403,7 @@ func FromJSON(data []byte, v any) error {
 
 // refusals is in the order two of them are chosen between.
 
-var refusals = []string{"malformed", "bad_string", "number_spelling", "wrong_type", "depth_exceeded", "duplicate_key", "duplicate_field", "unknown_field", "missing_field", "bad_enum", "bad_value", "trailing_bytes"}
+var refusals = []string{"malformed", "bad_string", "number_spelling", "wrong_type", "depth_exceeded", "duplicate_key", "bad_timestamp", "duplicate_field", "unknown_field", "missing_field", "bad_enum", "bad_value", "trailing_bytes"}
 
 func refusalRank(word string) int {
 	for i, w := range refusals {
@@ -5099,7 +5156,7 @@ func (d *DownloadOperatorDispatcher) ServiceContract() string {
 
 // DescribeServiceDefinitionHash is gen --hash over the canonical service definition.
 func (d *DownloadOperatorDispatcher) DescribeServiceDefinitionHash() string {
-	return "sha256:9709fb7c6a3652f3dcfde6a98dcdba83385632c66e92f7217ecbd53c016cff25"
+	return "sha256:df3423f418a6f39eb5448c92fae2d98095d3adab02a94242c0e3c2eafb8f5c2f"
 }
 func (d *DownloadOperatorDispatcher) WriteFrame(frame []byte) error {
 	v, err := servicePayload(frame)

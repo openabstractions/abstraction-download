@@ -243,11 +243,14 @@ func TestEgressRefusalRowNamesTheRule(t *testing.T) {
 }
 
 // An app the directory does not name reads its file's base name, with one
-// log line per program; OA's own programs read OpenAbstractions; a subject
+// log line per program; OA's own installed programs read OpenAbstractions,
+// and any other program with OA's file name reads its file name; a subject
 // with no program reads "Another program" (DL-O2).
 func TestDownloadRowTitleFallsBack(t *testing.T) {
 	logged := &lines{}
-	own := func(_, program string) bool { return strings.HasSuffix(program, "openabstractions.exe") }
+	own := func(account, program string) bool {
+		return account == "account" && strings.HasSuffix(program, "openabstractions.exe")
+	}
 	e := HTTPExecution{OnError: logged.add, OwnRequest: own, AppTitle: func(program string) (string, bool) {
 		return "Registered\x07 App", strings.HasSuffix(program, "registered.exe")
 	}}
@@ -263,6 +266,7 @@ func TestDownloadRowTitleFallsBack(t *testing.T) {
 		{subject("openabstractions.exe"), "OpenAbstractions"},
 		{subject("Some Tool.exe"), "Some Tool"},
 		{subject("Some Tool.exe"), "Some Tool"},
+		{&acceptanceprovider.AuthenticatedSubject{Account: "other", Program: filepath.Join(dir, "openabstractions.exe")}, "openabstractions"},
 		{nil, "Another program"},
 		{&acceptanceprovider.AuthenticatedSubject{Account: "account", Program: "Claude_pzs8sxrjxfjjc"}, "Another program"},
 		{&acceptanceprovider.AuthenticatedSubject{Account: "account", Program: "remote:" + strings.Repeat("ab", 32)}, "Another program"},
@@ -318,7 +322,9 @@ func TestRowFailureIsClosedText(t *testing.T) {
 		{"download attempt failed: credential:insecure_transport:hf-private", "credential", "Refused: a credential travels only over https", api.FailureCauseCredential},
 		{"download attempt failed: credential:not_permitted:hf-private", "", "download attempt failed: credential", api.FailureCauseCredential},
 		{"https://secret.example/file?sig=1 answered 404", "", "download attempt failed: not found", api.FailureCause("not_found")},
-		{"not enough disk space: this download needs 2.0 GiB and the disk has 1.0 GiB free; OpenAbstractions keeps 1.0 GiB free", "", "not enough disk space: this download needs 2.0 GiB and the disk has 1.0 GiB free; OpenAbstractions keeps 1.0 GiB free", ""},
+		{"context canceled\njob: lease has expired", "", "The final check took longer than OpenAbstractions allowed; trying again", api.FailureCause("other")},
+		{"not enough disk space: this download needs 2.0 GiB and the disk has 1.0 GiB free; OpenAbstractions keeps 1.0 GiB free", "", "Needs 2.0 GiB more free space on this disk to finish.", ""},
+		{"not enough disk space: this download needs 33.5 GiB and the disk C: has 33.3 GiB free; OpenAbstractions keeps 1.0 GiB free", "", "Needs 1.2 GiB more free space on C: to finish.", ""},
 	} {
 		got := rowFailure(&api.WorkFailure{Message: c.message, Cause: c.cause}, c.refusal)
 		if got.Message != c.want {
@@ -374,5 +380,35 @@ func TestFullRaiseStoreForgetsEndedJobs(t *testing.T) {
 	raises.SetLive(func(id string) bool { return id == "old-7" })
 	if err := raises.Raise("new"); err != nil && !errors.Is(err, download.ErrRaiseNotKept) || !raises.Has("new") || !raises.Has("old-7") || raises.Has("old-8") {
 		t.Fatalf("a full store kept ended jobs: %v", err)
+	}
+}
+
+// Once every byte is in, a row names its step: waiting for space while the
+// disk floor holds it, otherwise checking.
+func TestFinishWaitingNamesTheStepOnceBytesAreIn(t *testing.T) {
+	unit := func(done int64, failure string) acceptanceprovider.KindUnit {
+		var u acceptanceprovider.KindUnit
+		u.Unit.Progress = api.WorkProgress{Done: done, Total: 100}
+		if failure != "" {
+			u.Unit.Failure = &api.WorkFailure{Message: failure}
+		}
+		return u
+	}
+	for _, c := range []struct {
+		u    acceptanceprovider.KindUnit
+		live bool
+		want string
+	}{
+		{unit(50, ""), true, ""},
+		{unit(100, ""), true, download.WaitDelivery},
+		{unit(100, "not enough disk space: this download needs 1 B"), true, download.WaitDiskSpace},
+		{unit(100, ""), false, ""},
+	} {
+		if got := finishWaiting(c.u, c.live); got != c.want {
+			t.Errorf("finishWaiting(%+v) = %q, want %q", c.u.Unit.Progress, got, c.want)
+		}
+	}
+	if download.WaitingReason(download.WaitDelivery, time.Now()) != "Checking" || download.WaitingReason(download.WaitDiskSpace, time.Now()) != "Waiting for space" {
+		t.Fatal("the finish words read plainly")
 	}
 }

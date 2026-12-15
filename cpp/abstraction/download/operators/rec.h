@@ -226,19 +226,21 @@ inline const std::vector<std::string> kRaiseExtensions = {"abstraction.download/
 
 inline const std::vector<std::string> kRefusalRules = {"scheme", "credential", "redirect", "address", "local_network", "refused_host"};
 
-// One unit of work holding a download operation (DL-O2). Head, group, state,
+// One unit of work holding a download job (DL-O2). Head, group, state,
 // progress, complete, cancellation_requested, label and failure are the JOB-Y10
 // unit's. Application_title is the display title of the application that
 // submitted the unit, never a path, account or subject. Operations counts the
-// unit's download operations. Schedule_class is the highest class among its
+// unit's download jobs. Schedule_class is the highest class among its
 // unfinished downloads, and raised is true when the person raised it (DL-O3).
 // Paused is true when every unfinished download carries pause intent.
 // Bytes_per_second sums the DL-R59 rates of its transferring downloads;
 // seconds_left is its bytes left at that rate, zero when unknown. Waiting is
 // the first unfinished download's word with pool:ahead:<n> in full (DL-R60),
 // and reason its plain words (DL-O4). Refusal is the egress rule from
-// refusal_rules that failed the unit. A row carries no host, locator,
-// credential name, path, subject or account.
+// refusal_rules that failed the unit. Updated_at is when the unit last changed:
+// for a unit that ended, when it ended. Digest names the content of a unit that
+// holds one completed download. A row carries no host, locator, credential
+// name, path, subject or account.
 struct DownloadRow {
     std::string head;
     bool group = false;
@@ -258,6 +260,8 @@ struct DownloadRow {
     std::string label;
     std::optional<::abstraction::job::acceptance::WorkFailure> failure;
     std::string refusal;
+    std::string updated_at;
+    std::string digest;
 };
 
 // Rows of every caller scope's units that hold a download, each once at its
@@ -281,9 +285,10 @@ struct DownloadPage {
 // <owner>/<name>; question the pending question's id; credential the
 // credential's name; retry_after_ms the earliest useful retry in milliseconds,
 // omitted when zero. Stop asking is denied with ask none. Current carriers
-// include config@2, messages@1, registry@3, endpoint@2 and chat@3, declared in
-// config.thrift, messages.thrift, registration.thrift and inference.thrift.
-// Other services adopt it in their scheduled versions.
+// include config@2, messages@1, registry@3, endpoint@2, chat@3 and models@1,
+// declared in config.thrift, messages.thrift, registration.thrift,
+// inference.thrift and models.thrift. Other services adopt it in their
+// scheduled versions.
 struct EndpointRefusalDetail {
     std::string source;
     EndpointRefusalDecision decision{};
@@ -561,6 +566,8 @@ inline void enc_download_row(std::string& out, const DownloadRow& v, int depth) 
     if (const auto n = static_cast<std::uint64_t>(v.reason.size()); n > 64ULL) throw Refusal("bad_value",0);
     if (const auto n = static_cast<std::uint64_t>(v.label.size()); n != 0 && (n < 1ULL || n > 256ULL)) throw Refusal("bad_value",0);
     if (const auto n = static_cast<std::uint64_t>(v.refusal.size()); n > 32ULL) throw Refusal("bad_value",0);
+    if (const auto n = static_cast<std::uint64_t>(v.digest.size()); n > 135ULL) throw Refusal("bad_value",0);
+    for (const char ch : v.digest) { const auto c = static_cast<unsigned char>(ch); if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == ':' || c == '_' || c == '.' || c == '-')) throw Refusal("bad_value",0); }
     if (wire_name(v.state).empty()) throw Refusal("bad_enum", 0);
     out += '{';
     out += '\n';
@@ -683,6 +690,22 @@ inline void enc_download_row(std::string& out, const DownloadRow& v, int depth) 
         esc(out, "refusal");
         out += ": ";
         esc(out, v.refusal);
+    }
+    if (!v.updated_at.empty()) {
+        out += ',';
+        out += '\n';
+        pad(out, depth + 1);
+        esc(out, "updated_at");
+        out += ": ";
+        esc(out, write_timestamp(v.updated_at));
+    }
+    if (!v.digest.empty()) {
+        out += ',';
+        out += '\n';
+        pad(out, depth + 1);
+        esc(out, "digest");
+        out += ": ";
+        esc(out, v.digest);
     }
     out += '\n';
     pad(out, depth);
@@ -1679,6 +1702,14 @@ inline DownloadRow decode_download_row(Reader& r) {
                 if (seen & 131072u) r.refuse("duplicate_field");
                 seen |= 131072u;
                 v.refusal = r.str();
+            } else if (key == "updated_at") {
+                if (seen & 262144u) r.refuse("duplicate_field");
+                seen |= 262144u;
+                v.updated_at = read_timestamp(r);
+            } else if (key == "digest") {
+                if (seen & 524288u) r.refuse("duplicate_field");
+                seen |= 524288u;
+                v.digest = r.str();
             } else {
                 r.refuse("unknown_field");
             }
@@ -1703,6 +1734,8 @@ inline DownloadRow decode_download_row(Reader& r) {
     if (const auto n = static_cast<std::uint64_t>(v.reason.size()); n > 64ULL) r.refuse("bad_value");
     if (const auto n = static_cast<std::uint64_t>(v.label.size()); n != 0 && (n < 1ULL || n > 256ULL)) r.refuse("bad_value");
     if (const auto n = static_cast<std::uint64_t>(v.refusal.size()); n > 32ULL) r.refuse("bad_value");
+    if (const auto n = static_cast<std::uint64_t>(v.digest.size()); n > 135ULL) r.refuse("bad_value");
+    for (const char ch : v.digest) { const auto c = static_cast<unsigned char>(ch); if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == ':' || c == '_' || c == '.' || c == '-')) r.refuse("bad_value"); }
     if (wire_state) {
         const auto parsed = parse_oa_imported0(*wire_state);
         if (!parsed) r.refuse("bad_enum");
@@ -2516,7 +2549,7 @@ template <> inline EndpointDescriptionResult from_json<EndpointDescriptionResult
 
 namespace detail {
 // kRefusals is in the order two of them are chosen between.
-inline const std::vector<std::string> kRefusals = {"malformed", "bad_string", "number_spelling", "wrong_type", "depth_exceeded", "duplicate_key", "duplicate_field", "unknown_field", "missing_field", "bad_enum", "bad_value", "trailing_bytes"};
+inline const std::vector<std::string> kRefusals = {"malformed", "bad_string", "number_spelling", "wrong_type", "depth_exceeded", "duplicate_key", "bad_timestamp", "duplicate_field", "unknown_field", "missing_field", "bad_enum", "bad_value", "trailing_bytes"};
 
 inline int refusal_rank(std::string_view word) {
     for (std::size_t i = 0; i < kRefusals.size(); ++i)
@@ -2658,7 +2691,7 @@ struct DownloadOperatorDispatcher:FrameWriter,FrameExchanger{DownloadOperator&ha
 template<class H,class=decltype(static_cast<DownloadOperator&>(*static_cast<H*>(nullptr)))>explicit DownloadOperatorDispatcher(H&h):handler(h),ready_self_(&h),ready_hook_(detail::ready_hook<H>(0)),metadata_hook_(detail::metadata_hook<H>(0)){}
 // This dispatcher's service as abstraction.facade/endpoint@1 Describe lists it.
 DescribedService describe_service()const{DescribedService s{"abstraction.download/operator@1",true,std::string()};if(ready_hook_){s.ready=ready_hook_(ready_self_,s.why);if(s.ready)s.why.clear();}return s;}
-std::string describe_service_definition_hash()const{return "sha256:9709fb7c6a3652f3dcfde6a98dcdba83385632c66e92f7217ecbd53c016cff25";}
+std::string describe_service_definition_hash()const{return "sha256:df3423f418a6f39eb5448c92fae2d98095d3adab02a94242c0e3c2eafb8f5c2f";}
 std::pair<std::vector<std::string>,std::map<std::string,std::string>> describe_service_metadata()const{if(metadata_hook_)return metadata_hook_(ready_self_);return {};}
 void write_frame(std::string_view frame)override{auto v=detail::service_payload(frame);if(v.service!="abstraction.download/operator@1")throw DispatchError("unknown_service");
 if(v.method=="ListDownloads"){

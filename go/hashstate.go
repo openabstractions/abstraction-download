@@ -30,6 +30,8 @@ type hashState struct {
 type hashStates struct {
 	mu   sync.Mutex
 	byID map[string]hashState
+
+	verified map[string]verifiedFile
 }
 
 // keep records h, which has consumed exactly prefix bytes of partial, after
@@ -110,4 +112,49 @@ func hashedBytes(state []byte) int64 {
 		return -1
 	}
 	return int64(binary.BigEndian.Uint64(state[len(state)-8:]))
+}
+
+// verifiedFile is a partial whose whole-file digest this process computed,
+// with what identified the file then.
+type verifiedFile struct {
+	partial  string
+	digest   string
+	size     int64
+	modified time.Time
+}
+
+// keepDigest records that partial, as it is on disk now, hashes to digest.
+func (s *hashStates) keepDigest(id, partial, digest string) {
+	st, err := os.Stat(partial)
+	if err != nil || digest == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.verified == nil {
+		s.verified = map[string]verifiedFile{}
+	}
+	if _, ok := s.verified[id]; !ok && len(s.verified) >= hashStatesKept {
+		for k := range s.verified {
+			delete(s.verified, k)
+			break
+		}
+	}
+	s.verified[id] = verifiedFile{partial: partial, digest: digest, size: st.Size(), modified: st.ModTime()}
+}
+
+// digestOf returns the digest keepDigest recorded for partial when the file
+// still has size bytes and the same size and modification time, and "" otherwise.
+func (s *hashStates) digestOf(id, partial string, size int64) string {
+	s.mu.Lock()
+	kept, ok := s.verified[id]
+	s.mu.Unlock()
+	if !ok || kept.partial != partial || kept.size != size {
+		return ""
+	}
+	st, err := os.Stat(partial)
+	if err != nil || st.Size() != kept.size || !st.ModTime().Equal(kept.modified) {
+		return ""
+	}
+	return kept.digest
 }

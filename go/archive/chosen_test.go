@@ -557,3 +557,94 @@ func TestKeepChosenStopsOnKnownFolderChangeAndNoFolderQueuesNothing(t *testing.T
 		t.Fatalf("no archive enqueued work: %v", err)
 	}
 }
+
+// With Keep a copy of new downloads here off, a delivered accepted offer
+// member reaches the archive and an automatic pinned member does not.
+func TestModelMemberKeepFollowsTheChoiceWithKeepOff(t *testing.T) {
+	folder := fixture(t)
+	if err := SetKeep(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	accepted := []byte("an accepted offer member delivered by rename")
+	w := wantOf(accepted)
+	entry := mustEntry(t, folder, w.SHA256)
+	(Service{}).KeepModelMember("accepted", chosenSource(t, accepted), "sha256:"+w.SHA256, nil, false)
+	if got, err := os.ReadFile(entry); err != nil || !bytes.Equal(got, accepted) {
+		t.Fatalf("accepted offer member missing from the archive: %v", err)
+	}
+	pinned := []byte("an automatic pinned member delivered by rename")
+	p := wantOf(pinned)
+	(Service{}).KeepModelMember("pinned", chosenSource(t, pinned), "sha256:"+p.SHA256, nil, true)
+	queue, err := queueDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readChosen(queue, p.SHA256); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("an automatic member was queued with Keep off: %v", err)
+	}
+}
+
+// A member delivered while the archive setting cannot be read is held and
+// reaches the archive once the setting reads again.
+func TestModelMemberKeepWaitsForAReadableSetting(t *testing.T) {
+	folder := fixture(t)
+	var readable atomic.Bool
+	UseFolderSetting(func() (string, bool) { return folder, readable.Load() })
+	t.Cleanup(func() { UseFolderSetting(nil) })
+	retried := make(chan struct{}, 1)
+	retriedMembers = func() { retried <- struct{}{} }
+	t.Cleanup(func() { retriedMembers = nil })
+	data := []byte("an accepted offer member delivered during a settings outage")
+	w := wantOf(data)
+	entry := mustEntry(t, folder, w.SHA256)
+	(Service{}).KeepModelMember("outage", chosenSource(t, data), "sha256:"+w.SHA256, nil, false)
+	if _, err := os.Lstat(entry); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("an unreadable setting let the member publish: %v", err)
+	}
+	readable.Store(true)
+	Folder()
+	select {
+	case <-retried:
+	case <-t.Context().Done():
+		t.Fatal(t.Context().Err())
+	}
+	if got, err := os.ReadFile(entry); err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("held member missing from the archive after the setting read: %v", err)
+	}
+}
+
+// An automatic member queued while Keep a copy of new downloads here is on is
+// dropped by the writer when the person turns Keep off before the copy is
+// written; one queued and written with Keep on reaches the archive.
+func TestAutomaticMemberQueuedBeforeKeepOffIsDroppedAtWrite(t *testing.T) {
+	folder := fixture(t)
+	queue, err := queueDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	written := []byte("an automatic member written while Keep is on")
+	w := wantOf(written)
+	if err := queueChosen(queue, folder, w.SHA256, chosenSource(t, written), []provenance.Bound{}, true); err != nil {
+		t.Fatal(err)
+	}
+	writeQueued()
+	if got, err := os.ReadFile(mustEntry(t, folder, w.SHA256)); err != nil || !bytes.Equal(got, written) {
+		t.Fatalf("a member written with Keep on is missing from the archive: %v", err)
+	}
+
+	dropped := []byte("an automatic member queued before Keep was turned off")
+	d := wantOf(dropped)
+	if err := queueChosen(queue, folder, d.SHA256, chosenSource(t, dropped), []provenance.Bound{}, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetKeep(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	writeQueued()
+	if _, err := os.Lstat(mustEntry(t, folder, d.SHA256)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a member queued before Keep was turned off reached the archive: %v", err)
+	}
+	if _, err := readChosen(queue, d.SHA256); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the dropped member still waits in the queue: %v", err)
+	}
+}

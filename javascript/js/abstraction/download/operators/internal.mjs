@@ -125,6 +125,8 @@ function writeDownloadRow(out, v, depth) {
   { const n = ENC.encode(v.reason).length; if (n > 64) throw new Refusal("bad_value",0); }
   { const n = ENC.encode(v.label).length; if (n !== 0 && (n < 1 || n > 256)) throw new Refusal("bad_value",0); }
   { const n = ENC.encode(v.refusal).length; if (n > 32) throw new Refusal("bad_value",0); }
+  { const n = ENC.encode(v.digest).length; if (n > 135) throw new Refusal("bad_value",0); }
+  if (/[^a-z0-9_.:-]/.test(v.digest)) throw new Refusal("bad_value",0);
     if (typeof v.state !== "string") throw new Refusal("wrong_type",0);
     if (v.state !== "pending" && v.state !== "running" && v.state !== "transferred" && v.state !== "complete" && v.state !== "failed" && v.state !== "cancelled") { throw new Refusal("bad_enum",0); }
   out.byte(0x7b);
@@ -248,6 +250,22 @@ function writeDownloadRow(out, v, depth) {
     esc(out, "refusal");
     out.ascii(": ");
     esc(out, v.refusal);
+  }
+  if (v.updatedAt !== "") {
+    out.byte(0x2c);
+    out.byte(0x0a);
+    pad(out, depth + 1);
+    esc(out, "updated_at");
+    out.ascii(": ");
+    esc(out, writeTimestamp(v.updatedAt));
+  }
+  if (v.digest !== "") {
+    out.byte(0x2c);
+    out.byte(0x0a);
+    pad(out, depth + 1);
+    esc(out, "digest");
+    out.ascii(": ");
+    esc(out, v.digest);
   }
   out.byte(0x0a);
   pad(out, depth);
@@ -740,21 +758,98 @@ function readList(r, elem) {
   return out;
 }
 
-// One unit of work holding a download operation (DL-O2). Head, group, state,
+const isDigits = (s, i, n) => {
+  if (s.length < i + n) return false;
+  for (let k = 0; k < n; k++) if (s[i + k] < "0" || s[i + k] > "9") return false;
+  return true;
+};
+
+const datePart = (s) =>
+  s.length >= 19 && isDigits(s, 0, 4) && s[4] === "-" && isDigits(s, 5, 2) && s[7] === "-" &&
+  isDigits(s, 8, 2) && isDigits(s, 11, 2) && s[13] === ":" && isDigits(s, 14, 2) && s[16] === ":" &&
+  isDigits(s, 17, 2);
+
+// [DEF-G1] rfc3339-wide: what a reader accepts. Any fraction of one to nine
+// digits or none, either case of the separators, and a numeric offset.
+function lexicalTimestamp(s) {
+  if (!datePart(s) || (s[10] !== "T" && s[10] !== "t")) return false;
+  let i = 19;
+  if (i < s.length && s[i] === ".") {
+    i++;
+    const start = i;
+    while (i < s.length && s[i] >= "0" && s[i] <= "9") i++;
+    if (i - start < 1 || i - start > 9) return false;
+  }
+  if (i >= s.length) return false;
+  if (s[i] === "Z" || s[i] === "z") return i + 1 === s.length;
+  if (s[i] !== "+" && s[i] !== "-") return false;
+  return s.length === i + 6 && isDigits(s, i + 1, 2) && s[i + 3] === ":" && isDigits(s, i + 4, 2);
+}
+
+// [DEF-G2] rfc3339-micros: what a writer emits. Exactly six fractional digits,
+// upper-case separators, UTC.
+export function microsTimestamp(s) {
+  return s.length === 27 && normalizedTimestamp(s) === s;
+}
+
+function readTimestamp(r) {
+  const at = r.pos;
+  const s = r.string();
+  if (!wideTimestamp(s)) {
+    r.pos = at;
+    throw r.refuse("bad_timestamp");
+  }
+  return s;
+}
+
+function timestampDays(y, m) {
+  if (m === 2) return y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0) ? 29 : 28;
+  return [4, 6, 9, 11].includes(m) ? 30 : 31;
+}
+function normalizedTimestamp(s) {
+  if (!lexicalTimestamp(s)) return "";
+  let y=Number(s.slice(0,4)), m=Number(s.slice(5,7)), d=Number(s.slice(8,10));
+  const h=Number(s.slice(11,13)), minute=Number(s.slice(14,16)), sec=Number(s.slice(17,19));
+  if (m<1 || m>12 || d<1 || d>timestampDays(y,m) || h>23 || minute>59 || sec>59) return "";
+  let i=19, fraction="";
+  if (s[i]===".") { const start=++i; while(s[i]>="0" && s[i]<="9") i++; fraction=s.slice(start,i); }
+  let total=h*60+minute;
+  if(s[i]==="+" || s[i]==="-") {
+    const oh=Number(s.slice(i+1,i+3)), om=Number(s.slice(i+4,i+6));
+    if(oh>23 || om>59) return "";
+    total += (s[i]==="+" ? -1 : 1)*(oh*60+om);
+  }
+  if(total<0) {total+=1440; d--;} else if(total>=1440) {total-=1440; d++;}
+  if(d===0) {m--; if(m===0) {y--; m=12;} d=timestampDays(y,m);}
+  if(d>timestampDays(y,m)) {d=1; m++; if(m===13) {y++; m=1;}}
+  if(y<0 || y>9999) return "";
+  const pad=(n,w)=>String(n).padStart(w,"0");
+  return pad(y,4)+"-"+pad(m,2)+"-"+pad(d,2)+"T"+pad(Math.floor(total/60),2)+":"+pad(total%60,2)+":"+pad(sec,2)+"."+(fraction+"000000").slice(0,6)+"Z";
+}
+export function wideTimestamp(s) { return normalizedTimestamp(s)!==""; }
+function writeTimestamp(s) {
+  const result=normalizedTimestamp(s);
+  if(result==="") throw new Refusal("bad_timestamp",0);
+  return result;
+}
+
+// One unit of work holding a download job (DL-O2). Head, group, state,
 // progress, complete, cancellation_requested, label and failure are the JOB-Y10
 // unit's. Application_title is the display title of the application that
 // submitted the unit, never a path, account or subject. Operations counts the
-// unit's download operations. Schedule_class is the highest class among its
+// unit's download jobs. Schedule_class is the highest class among its
 // unfinished downloads, and raised is true when the person raised it (DL-O3).
 // Paused is true when every unfinished download carries pause intent.
 // Bytes_per_second sums the DL-R59 rates of its transferring downloads;
 // seconds_left is its bytes left at that rate, zero when unknown. Waiting is
 // the first unfinished download's word with pool:ahead:<n> in full (DL-R60),
 // and reason its plain words (DL-O4). Refusal is the egress rule from
-// refusal_rules that failed the unit. A row carries no host, locator,
-// credential name, path, subject or account.
+// refusal_rules that failed the unit. Updated_at is when the unit last changed:
+// for a unit that ended, when it ended. Digest names the content of a unit that
+// holds one completed download. A row carries no host, locator, credential
+// name, path, subject or account.
 export function newDownloadRow() {
-  return { head: "", group: false, applicationTitle: "", state: "", progress: newOAImported1(), operations: 0n, complete: false, scheduleClass: "", raised: false, paused: false, cancellationRequested: false, bytesPerSecond: 0n, secondsLeft: 0n, waiting: "", reason: "", label: "", failure: null, refusal: "" };
+  return { head: "", group: false, applicationTitle: "", state: "", progress: newOAImported1(), operations: 0n, complete: false, scheduleClass: "", raised: false, paused: false, cancellationRequested: false, bytesPerSecond: 0n, secondsLeft: 0n, waiting: "", reason: "", label: "", failure: null, refusal: "", updatedAt: "", digest: "" };
 }
 
 // Rows of every caller scope's units that hold a download, each once at its
@@ -882,6 +977,14 @@ function readDownloadRow(r) {
         if (seen & 131072) throw r.refuse("duplicate_field");
         seen |= 131072;
         v.refusal = r.string();
+      } else if (key === "updated_at") {
+        if (seen & 262144) throw r.refuse("duplicate_field");
+        seen |= 262144;
+        v.updatedAt = readTimestamp(r);
+      } else if (key === "digest") {
+        if (seen & 524288) throw r.refuse("duplicate_field");
+        seen |= 524288;
+        v.digest = r.string();
       } else {
         throw r.refuse("unknown_field");
       }
@@ -906,6 +1009,8 @@ function readDownloadRow(r) {
   { const n = ENC.encode(v.reason).length; if (n > 64) throw r.refuse("bad_value"); }
   { const n = ENC.encode(v.label).length; if (n !== 0 && (n < 1 || n > 256)) throw r.refuse("bad_value"); }
   { const n = ENC.encode(v.refusal).length; if (n > 32) throw r.refuse("bad_value"); }
+  { const n = ENC.encode(v.digest).length; if (n > 135) throw r.refuse("bad_value"); }
+  if (/[^a-z0-9_.:-]/.test(v.digest)) throw r.refuse("bad_value");
     if (v.state !== "pending" && v.state !== "running" && v.state !== "transferred" && v.state !== "complete" && v.state !== "failed" && v.state !== "cancelled") { throw r.refuse("bad_enum"); }
   return v;
 }
@@ -1285,7 +1390,7 @@ export function fromJson(kind, data) {
 }
 
 // refusals is in the order two of them are chosen between.
-const refusals = ["malformed", "bad_string", "number_spelling", "wrong_type", "depth_exceeded", "duplicate_key", "duplicate_field", "unknown_field", "missing_field", "bad_enum", "bad_value", "trailing_bytes"];
+const refusals = ["malformed", "bad_string", "number_spelling", "wrong_type", "depth_exceeded", "duplicate_key", "bad_timestamp", "duplicate_field", "unknown_field", "missing_field", "bad_enum", "bad_value", "trailing_bytes"];
 
 function refusalRank(word) {
   return refusals.indexOf(word);
@@ -1347,7 +1452,7 @@ function _serviceCheck(kind, value, depth = 0) {
 }
 
 const _serviceRecords = Object.create(null);
-_serviceRecords["DownloadRow"] = [["head","string","never"],["group","bool","never"],["applicationTitle","string","never"],["state","string","never"],["progress","OAImported1","never"],["operations","i64","never"],["complete","bool","never"],["scheduleClass","string","never"],["raised","bool","never"],["paused","bool","never"],["cancellationRequested","bool","never"],["bytesPerSecond","i64","zero"],["secondsLeft","i64","zero"],["waiting","string","zero"],["reason","string","zero"],["label","string","absent"],["failure","OAImported2","absent"],["refusal","string","zero"],];
+_serviceRecords["DownloadRow"] = [["head","string","never"],["group","bool","never"],["applicationTitle","string","never"],["state","string","never"],["progress","OAImported1","never"],["operations","i64","never"],["complete","bool","never"],["scheduleClass","string","never"],["raised","bool","never"],["paused","bool","never"],["cancellationRequested","bool","never"],["bytesPerSecond","i64","zero"],["secondsLeft","i64","zero"],["waiting","string","zero"],["reason","string","zero"],["label","string","absent"],["failure","OAImported2","absent"],["refusal","string","zero"],["updatedAt","string","zero"],["digest","string","zero"],];
 _serviceRecords["DownloadPage"] = [["outcome","string","never"],["rows","list<DownloadRow>","never"],["next","string","never"],["complete","bool","never"],];
 _serviceRecords["OADownloadOperatorListDownloadsArguments"] = [["cursor","string","never"],["limit","i64","never"],];
 _serviceRecords["OADownloadOperatorRaiseOperationArguments"] = [["operationId","string","never"],];
@@ -1534,7 +1639,7 @@ _importedChecks["OAImported2"] = checkImportedOAImported2;
 _importedChecks["OAImported4"] = checkImportedOAImported4;
 
 const _namedRecords = Object.create(null);
-_namedRecords["DownloadRow"] = [["head","string","never"],["group","bool","never"],["applicationTitle","string","never"],["state","string","never"],["progress","OAImported1","never"],["operations","i64","never"],["complete","bool","never"],["scheduleClass","string","never"],["raised","bool","never"],["paused","bool","never"],["cancellationRequested","bool","never"],["bytesPerSecond","i64","zero"],["secondsLeft","i64","zero"],["waiting","string","zero"],["reason","string","zero"],["label","string","absent"],["failure","OAImported2","absent"],["refusal","string","zero"],];
+_namedRecords["DownloadRow"] = [["head","string","never"],["group","bool","never"],["applicationTitle","string","never"],["state","string","never"],["progress","OAImported1","never"],["operations","i64","never"],["complete","bool","never"],["scheduleClass","string","never"],["raised","bool","never"],["paused","bool","never"],["cancellationRequested","bool","never"],["bytesPerSecond","i64","zero"],["secondsLeft","i64","zero"],["waiting","string","zero"],["reason","string","zero"],["label","string","absent"],["failure","OAImported2","absent"],["refusal","string","zero"],["updatedAt","string","zero"],["digest","string","zero"],];
 _namedRecords["DownloadPage"] = [["outcome","string","never"],["rows","list<DownloadRow>","never"],["next","string","never"],["complete","bool","never"],];
 function _namedCheck(kind, value, depth = 0, limit = DEPTH_LIMIT) {
   if (depth > limit) throw new Refusal("depth_exceeded", 0);

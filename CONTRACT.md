@@ -341,7 +341,7 @@ same single-link regular file. Only the current lease holder may clean
 stages from earlier epochs. It checks each name and identity under the held
 store root and removes at most 16 per pass, directly in reserved `work`
 for the job whose partial is `work/<id>`. A matching job id, a link, a
-changed identity or an unreadable entry leaves the file in place. Older
+changed identity or an unreadable entry leaves the file in place. Earlier
 stages elsewhere stay and are named in the run log.
 
 A file source carrying `store` is a reuse hint. An old `store: job` source
@@ -359,8 +359,8 @@ private. Missing folders above the root are created one at a time beneath held
 parents, with the access the platform gives new folders, and keep it. On
 Linux each folder that receives a new folder, the root's parent included,
 must pass identity's `CheckHeldParent` (ID-D4). A folder another account
-can rename entries in refuses this configuration, and the refusal names
-that folder. An unavailable check refuses this configuration, including on
+can rename entries in refuses these settings, and the refusal names
+that folder. An unavailable check refuses these settings, including on
 macOS. The managed default root keeps its existing STO-L9 setup.
 
 For migrated work, the provider rereads the checked migration origin from
@@ -380,7 +380,7 @@ Any app whose download job the service admits gets this, with no further
 right, as DL-R54 allows. The runner looks for the file under its content
 name `sha256/<hex>`, then under the names a stored listing of the folder
 records by SHA-256, by the hex in the name and by the job's size. With no
-candidate, a folder that answers and a listing older than ten minutes, it
+candidate, a folder that answers and a listing over ten minutes old, it
 lists the folder again first, within the walk's bounds of 30 seconds and
 50,000 entries. It copies
 a candidate into the job's own partial file, hashing every byte, and the
@@ -401,7 +401,7 @@ volume's free space after it would fall
 below the smaller of 10% of the volume and 50 GB, when the person turned
 Keep a copy of new downloads here off, or when the listing records that
 SHA-256 under another name. Every archive path is built from the person's
-folder and a validated lowercase 64-hex digest. No result, progress,
+folder and a validated lowercase 64-hex digest. No output, progress,
 receipt or error an app sees names the archive folder or a credential; the
 runtime opens the share with the person's own logon. The local queue keeps
 at most 32 GB, the archive has no per-app quota, and the runtime never
@@ -413,7 +413,7 @@ OA's own job tries the archive after its sources when the archive is
 measured clearly slower (DL-R56, DL-R57).
 
 For DL-R44, §5 of the 2026-11-30 proofs-and-sources ruling (`decisions/RULING-2026-11-30-proofs-and-sources.md`) supersedes
-the older size-only quarantine criterion. The declared size determines whether
+the previous size-only quarantine criterion. The declared size determines whether
 a managed entry fits the request. Moving a managed entry to `.bad` requires a
 complete SHA-256 that differs from its content name and a matching held file
 occurrence. An entry with the right digest stays available when a request gives
@@ -469,7 +469,7 @@ Architect ruling of 2026-11-11, as given:
 > 4. Security review: rides the single R30 pass. Checklist:
 >    - verification before hand-off;
 >    - digest format validation and path build;
->    - no NAS credential or path in any app-visible result or error;
+>    - no NAS credential or path in any app-visible output or error;
 >    - temporary-then-rename on both sides;
 >    - the fallback when the NAS is unreachable or an entry mismatches.
 
@@ -881,8 +881,8 @@ at any size and preserves its archive reserve. Accepted offer downloads keep
 the person's explicit choice. Automatic keeps follow Keep a copy of new
 downloads. A confirmed transfer that still needs archiving leaves verified
 local bytes and a durable chosen record before it publishes a delivered job.
-With unreadable Config the destination remains unresolved until it can be
-read. Start, native Config changes and queue activity wake the writer. Archive
+With unreadable settings the destination remains unresolved until it can be
+read. Start, native settings changes and queue activity wake the writer. Archive
 reserve refusals retain the model member and its partial for a later pass.
 For other downloads, the 50 MiB floor stays in force.
 
@@ -927,9 +927,9 @@ The person's view of every app's downloads, and the raise behind the Panel's
 names exactly `abstraction.download/operator.read`, which decides
 `ListDownloads`, and `abstraction.download/schedule.raise`, which decides
 `RaiseOperation`, each on the resource `abstraction.download/operator@1`.
-Every call MUST ask the configured decision, with no cached permit, before
-any record is read. With no configured decision every call is `forbidden`;
-a decision that cannot be obtained is `unavailable` and reads or changes
+Every call MUST ask the configured rights check, with no cached permit, before
+any record is read. With no configured rights check every call is `forbidden`;
+a rights check that cannot be obtained is `unavailable` and reads or changes
 nothing. Neither action asks a first-use question. The runtime registers both
 beside the job's actions, and each operator program holds both by
 installation when a download executor is composed. `inventory.read` grants
@@ -1196,19 +1196,19 @@ temporary grace, retains aliased or unobserved link counts, and excludes migrate
 and delegated destinations. The runtime runs this pass ten minutes after it
 starts and then once a day. Each pass reads `tmp_max_retention` again and uses
 it as the temporary grace, raised to at least one day; a pass whose setting
-cannot be read removes nothing. A result is collected only after `LinkResult`
+cannot be read removes nothing. An output is collected only after `LinkResult`
 gave it another name (JOB-A17), and only once no other name is left, for example
-after the person removed the staged model file that shared it. A result no
+after the person removed the staged model file that shared it. An output no
 caller linked stays, and so does a linked result whose other name exists. A
 visible complete result found with another name and no recorded link, as
 `LinkResult` left them before it recorded links, gains the record in that pass.
 Each removal writes one `abstraction.storage/retention.removed` log record.
 
 The runtime's `download-provider.json` is provider-binding `data`: it retains
-the selected backend, the built-in `native` provider, beside the managed job
+the selected implementation, the built-in `native` provider, beside the managed job
 store. It survives process restarts and is retained with that store. A changed
 binding is refused at startup so existing accepted jobs keep their provider. A
-0.8 store bound to the retired job-folder backend (`nas`) is kept aside whole
+0.8 store bound to the removed job-folder backend (`nas`) is kept aside whole
 at the first 0.9.0 start; its unfinished downloads are resubmitted to the
 built-in provider under their original caller binding and idempotency key,
 and one record, `download-migration.json` beside the store, states the count
@@ -1963,7 +1963,7 @@ thing every person and every program can write.
 A `Delegator` hands a job to something that will still be working after this
 process exits: BITS on Windows, or another runtime's job service reached as a
 remote delegate. The job-folder `nas` delegate, which wrote records into a
-store both machines opened, was retired in 0.9.0 (architect ruling
+store both machines opened, was removed in 0.9.0 (architect ruling
 2026-11-23, B2). A NAS holds the download archive (DL-R44), and a NAS that
 should run downloads itself is a paired runtime.
 

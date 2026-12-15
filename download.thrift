@@ -72,10 +72,10 @@ refusal {
 // never carries `cause`. A reader that knows only failure@1 keeps the class.
 const list<string> failure_names = ["abstraction.download/failure@1", "abstraction.download/failure@2"]
 
-// The download archive's folder is one setting, this config@2 key (architect
-// ruling 2026-11-23, B3). Its descriptor lives in the config catalogue,
+// The download archive's folder is one setting, this config@2 key.
+// Its descriptor lives in the config catalogue,
 // abstraction-config/keys.json; the runtime and the Panel read it through
-// the config service. The archive is the one NAS path downloads have.
+// the config service. The archive is the one NAS share downloads use.
 const string archive_folder_setting = "download.archive_folder"
 
 // Why the last attempt ended, and whether trying again could ever help.
@@ -93,7 +93,7 @@ const string archive_folder_setting = "download.archive_folder"
 // is right where a stranger extends a document we carry; nobody extends this
 // one, the key above is its version, and refusing makes an unreadable payload
 // behave like an absent class: the record's diagnostic remains an unclassed
-// failure. Claimability is determined by the job state, not this payload. See
+// failure. The job state alone decides whether the job can be acquired. See
 // CONTRACT.md [DL-E16]. A present Failure remains a failure when error is empty.
 struct Failure {
   1: required string error

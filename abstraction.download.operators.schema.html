@@ -7,7 +7,7 @@
 
 <main>
 <nav class="site" aria-label="Primary navigation"><a class="name" href="index.html">OpenAbstractions</a>
-<a href="adopt.html">Adopt</a><a href="cases.html">Cases</a><span class="nav-devs-label">for developers</span><a href="reference.html">Reference</a><a href="coverage.html">Coverage</a><a href="catalogue.html">Catalogue</a><a href="https://github.com/openabstractions">GitHub</a></nav>
+<a href="adopt.html">Adopt</a><a href="cases.html">Cases</a><a href="whats-new.html">What's new</a><span class="nav-devs-label">for developers</span><a href="reference.html">Reference</a><a href="coverage.html">Coverage</a><a href="catalogue.html">Catalogue</a><a href="https://github.com/openabstractions">GitHub</a></nav>
 
 
 <h1>Schema</h1>
@@ -19,12 +19,12 @@
 <p>Wire identity: <code>abstraction.download/operator@1</code></p>
 <p>Frames carry version, service, method and typed arguments. Transport owns framing, associated exchanges, deadlines and connections. Unknown version/service/method and malformed arguments are rejected before invoking a handler. One-way WriteFrame success means local submission, not remote acceptance or persistence.</p>
 <p>Request-response methods use ExchangeFrame. Replies carry version, service, method, ok and payload; success payload contains typed value (or an empty object for void). Error payload contains nonempty code and message, which may be empty. ServiceError preserves unknown codes. Unexpected handler failures become internal without private details; invalid results become invalid_result. Clients validate reply identity and result before exposing it. A malformed frame or transport failure remains a local error; the transport must associate each response with its exchange. C++ dispatchers are pure protocol bindings, not listening servers.</p>
-<p>List the units of work holding a download, of every caller scope, one row per unit at its head, under ListAccountUnits&#39; limit, session, replay and gap rules; limit is 1..64 rows. The cursor is bound to the caller and to this listing, and never continues another listing nor theirs it. Each call reads at most 256 records, counting every node of every unit it scans, skipped units included; a page ends at a unit boundary. Each call is decided by the rule abstraction.download/operator.read on abstraction.download/operator@1 before any record is read (DL-O2). An earlier runtime serves no abstraction.download/operator@1: resolution finds no provider, or its endpoint answers unknown_service.</p>
+<p>List the units of work holding a download, of every caller scope, one row per unit at its head, under ListAccountUnits&#39; limit, session, replay and gap rules; limit is 1..64 rows. The cursor is bound to the caller and to this listing, and never continues another listing nor theirs it. Each call reads at most 256 records, counting every node of every unit it scans, skipped units included; a page ends at a unit boundary. Each call is gated by abstraction.download/operator.read on resource abstraction.download/operator@1 before any record is read (DL-O2). An earlier runtime serves no abstraction.download/operator@1: resolution finds no provider, or its endpoint answers unknown_service.</p>
 <h3><code>ListDownloads</code></h3><p><code>request-response</code> <code>DownloadPage</code> · readonly <span class="tag">[DEF-S3]</span></p><ul>
 <li>Argument 1: <code>string</code> <code>cursor</code> (required; length ..128 UTF-8 bytes; refusal <code>bad_value</code>, including zero/false/empty)</li>
 <li>Argument 2: <code>i64</code> <code>limit</code> (required, including zero/false/empty)</li>
 </ul>
-<p>Raise every unfinished download in the unit holding this id to interactive, outside its app&#39;s four (DL-R52), as the Panel&#39;s Download now does. The id follows CancelOperation&#39;s rules, and the raise reaches what PauseOperation reaches. It leaves intent unchanged and cannot be lowered. Unsupported: the unit holds no unfinished download. Each call is decided by the rule abstraction.download/schedule.raise on abstraction.download/operator@1 before any record is read (DL-O3). An earlier runtime serves no abstraction.download/operator@1: resolution finds no provider, or its endpoint answers unknown_service.</p>
+<p>Raise every unfinished download in the unit holding this id to interactive, outside its application&#39;s limit of four interactive jobs (DL-R52), as the Panel&#39;s Download now does. The id follows CancelOperation&#39;s rules, and the raise reaches what PauseOperation reaches. It leaves intent unchanged and cannot be lowered. Unsupported: the unit holds no unfinished download. Each call is gated by abstraction.download/schedule.raise on resource abstraction.download/operator@1 before any record is read (DL-O3). An earlier runtime serves no abstraction.download/operator@1: resolution finds no provider, or its endpoint answers unknown_service.</p>
 <h3><code>RaiseOperation</code></h3><p><code>request-response</code> <code>acceptance.OperatorIntent</code> · idempotent</p><ul>
 <li>Argument 1: <code>string</code> <code>operation_id</code> (required; length 1..256 UTF-8 bytes; pattern no_control; refusal <code>bad_value</code>, including zero/false/empty)</li>
 </ul>
@@ -48,6 +48,13 @@
 <tr><td>built in</td><td><code>acceptance.InventoryOutcome</code> <code>acceptance.WorkState</code> <code>bool</code> <code>i64</code> <code>string</code></td></tr>
 <tr><td>declared below</td><td><code>acceptance.WorkFailure</code> <code>acceptance.WorkProgress</code></td></tr>
 <tr><td>repeated record <span class="tag">[DEF-A9]</span></td><td><code>list&lt;DownloadRow&gt;</code></td></tr>
+</tbody></table></div>
+<h3 id="named-types">Named types <span class="tag">[DEF-T2]</span></h3>
+<p class="meta">One spelling is written <span class="tag">[DEF-G2]</span> and a wider set is read <span class="tag">[DEF-G1]</span>; the width between them is the interoperability guarantee.</p>
+<div class="wrap"><table>
+<thead><tr><th>name</th><th>is</th><th>written</th><th>read</th></tr></thead>
+<tbody>
+<tr><td><code>timestamp</code></td><td><code>string</code></td><td><code>rfc3339-micros</code></td><td><code>rfc3339-wide</code></td></tr>
 </tbody></table></div>
 <h2 id="structs">Structs <span class="tag">[DEF-T1]</span></h2>
 <p class="meta">A field is required, or says when it is omitted <span class="tag">[DEF-A4]</span>. Each struct says on its own what it does with a field name it has never heard of <span class="tag">[DEF-A7]</span>. A wire name never moves; where a language must spell it differently the field says so <span class="tag">[DEF-A2]</span>.</p>
@@ -74,6 +81,8 @@
 <tr><td>16</td><td><code>label</code></td><td><code>string</code></td><td>optional · omitted when absent; length 1..256 UTF-8 bytes; refusal <code>bad_value</code></td><td>—</td></tr>
 <tr><td>17</td><td><code>failure</code></td><td><code>acceptance.WorkFailure</code></td><td>optional · omitted when absent</td><td>—</td></tr>
 <tr><td>18</td><td><code>refusal</code></td><td><code>string</code></td><td>optional · omitted when zero; length ..32 UTF-8 bytes; refusal <code>bad_value</code></td><td>—</td></tr>
+<tr><td>19</td><td><code>updated_at</code></td><td><code>timestamp</code></td><td>optional · omitted when zero</td><td>—</td></tr>
+<tr><td>20</td><td><code>digest</code></td><td><code>string</code></td><td>optional · omitted when zero; length ..135 UTF-8 bytes; pattern ascii_lower_token; refusal <code>bad_value</code></td><td>—</td></tr>
 </tbody></table></div>
 <h3 id="struct-DownloadPage"><code>DownloadPage</code></h3>
 <p class="meta">the document <span class="tag">[DEF-A1]</span> · unknown fields <code>refuse</code></p>
@@ -103,12 +112,13 @@
 <tr><td>4</td><td><code>wrong_type</code></td><td><code>grammar</code></td></tr>
 <tr><td>5</td><td><code>depth_exceeded</code></td><td><code>grammar</code></td></tr>
 <tr><td>6</td><td><code>duplicate_key</code></td><td><code>grammar</code></td></tr>
-<tr><td>7</td><td><code>duplicate_field</code></td><td><code>structure</code></td></tr>
-<tr><td>8</td><td><code>unknown_field</code></td><td><code>structure</code></td></tr>
-<tr><td>9</td><td><code>missing_field</code></td><td><code>structure</code></td></tr>
-<tr><td>10</td><td><code>bad_enum</code></td><td><code>structure</code></td></tr>
-<tr><td>11</td><td><code>bad_value</code></td><td><code>structure</code></td></tr>
-<tr><td>12</td><td><code>trailing_bytes</code></td><td><code>document</code></td></tr>
+<tr><td>7</td><td><code>bad_timestamp</code></td><td><code>grammar</code></td></tr>
+<tr><td>8</td><td><code>duplicate_field</code></td><td><code>structure</code></td></tr>
+<tr><td>9</td><td><code>unknown_field</code></td><td><code>structure</code></td></tr>
+<tr><td>10</td><td><code>missing_field</code></td><td><code>structure</code></td></tr>
+<tr><td>11</td><td><code>bad_enum</code></td><td><code>structure</code></td></tr>
+<tr><td>12</td><td><code>bad_value</code></td><td><code>structure</code></td></tr>
+<tr><td>13</td><td><code>trailing_bytes</code></td><td><code>document</code></td></tr>
 </tbody></table></div>
 
 <footer>

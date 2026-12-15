@@ -31,6 +31,9 @@ type chosenCopy struct {
 	Scope     string             `json:"scope,omitempty"`
 	Model     bool               `json:"model,omitempty"`
 	Automatic bool               `json:"automatic,omitempty"`
+	// KeepRule marks a copy that follows Keep a copy of new downloads: the
+	// writer drops it when the setting is off at write time.
+	KeepRule bool `json:"keep_rule,omitempty"`
 }
 
 type chosenResult struct {
@@ -98,7 +101,7 @@ func readChosen(queue, key string) (queued, error) {
 	return item, nil
 }
 
-func queueChosen(queue, folder, sha, source string, bounds []provenance.Bound) error {
+func queueChosen(queue, folder, sha, source string, bounds []provenance.Bound, keepRule bool) error {
 	if !filepath.IsAbs(source) {
 		return os.ErrInvalid
 	}
@@ -109,7 +112,7 @@ func queueChosen(queue, folder, sha, source string, bounds []provenance.Bound) e
 	if !info.Mode().IsRegular() {
 		return os.ErrInvalid
 	}
-	choice := chosenCopy{Folder: folder, Source: source, Bounds: provenance.Canonical(bounds), Total: info.Size(), At: time.Now().UTC()}
+	choice := chosenCopy{Folder: folder, Source: source, Bounds: provenance.Canonical(bounds), Total: info.Size(), At: time.Now().UTC(), KeepRule: keepRule}
 	if err := os.MkdirAll(queue, 0700); err != nil {
 		return err
 	}
@@ -340,6 +343,9 @@ func writeChosen(queue, folder string, keep bool, item queued, owner *modelWrite
 			return errFolderUnreadable
 		}
 		if choice.Model && (setting == "" || choice.Automatic && !keepFrom(account)) {
+			return errStopped
+		}
+		if choice.KeepRule && !keepFrom(account) {
 			return errStopped
 		}
 		if setting != choice.Folder || folder != choice.Folder {

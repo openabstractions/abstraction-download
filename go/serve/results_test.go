@@ -140,3 +140,20 @@ func TestHTTPFailureClassificationPreservesUnknown(t *testing.T) {
 		}
 	}
 }
+
+// A retry after the lease lapsed during the final check reads as a plain line
+// in the snapshot that `jobs show` prints.
+func TestALapsedLeaseFailureReadsAsAPlainLine(t *testing.T) {
+	raw := `{"error":"context canceled\njob: lease has expired"}`
+	record := &job.Record{State: job.StatePending, Extensions: map[string]json.RawMessage{
+		download.FailureExtension:      json.RawMessage(raw),
+		download.FailureCauseExtension: json.RawMessage(`{"error":"context canceled\njob: lease has expired","cause":"other"}`),
+	}}
+	failure := (HTTPExecution{}).OperationFailure(record)
+	if failure == nil || failure.Message != download.FinishOutlastedSentence || failure.Classification.String() != "retryable" {
+		t.Fatalf("failure %+v", failure)
+	}
+	if row := rowFailure(failure, ""); row.Message != download.FinishOutlastedSentence {
+		t.Fatalf("row reads %q", row.Message)
+	}
+}

@@ -85,18 +85,20 @@ pub const RAISE_EXTENSIONS: [&str; 1] = ["abstraction.download/raised@1"];
 
 pub const REFUSAL_RULES: [&str; 6] = ["scheme", "credential", "redirect", "address", "local_network", "refused_host"];
 
-/// One unit of work holding a download operation (DL-O2). Head, group, state,
+/// One unit of work holding a download job (DL-O2). Head, group, state,
 /// progress, complete, cancellation_requested, label and failure are the
 /// JOB-Y10 unit's. Application_title is the display title of the application
 /// that submitted the unit, never a path, account or subject. Operations counts
-/// the unit's download operations. Schedule_class is the highest class among
-/// its unfinished downloads, and raised is true when the person raised it
-/// (DL-O3). Paused is true when every unfinished download carries pause intent.
+/// the unit's download jobs. Schedule_class is the highest class among its
+/// unfinished downloads, and raised is true when the person raised it (DL-O3).
+/// Paused is true when every unfinished download carries pause intent.
 /// Bytes_per_second sums the DL-R59 rates of its transferring downloads;
 /// seconds_left is its bytes left at that rate, zero when unknown. Waiting is
 /// the first unfinished download's word with pool:ahead:<n> in full (DL-R60),
 /// and reason its plain words (DL-O4). Refusal is the egress rule from
-/// refusal_rules that failed the unit. A row carries no host, locator,
+/// refusal_rules that failed the unit. Updated_at is when the unit last
+/// changed: for a unit that ended, when it ended. Digest names the content of a
+/// unit that holds one completed download. A row carries no host, locator,
 /// credential name, path, subject or account.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DownloadRow {
@@ -118,6 +120,8 @@ pub struct DownloadRow {
     pub label: ::std::string::String,
     pub failure: ::std::option::Option<OAImported2>,
     pub refusal: ::std::string::String,
+    pub updated_at: ::std::string::String,
+    pub digest: ::std::string::String,
 }
 
 /// Rows of every caller scope's units that hold a download, each once at its
@@ -198,6 +202,9 @@ fn enc_download_row(out: &mut ::std::vec::Vec<u8>, v: &DownloadRow, depth: i32) 
     if n != 0 && !(1..=256).contains(&n) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
     let n = v.refusal.len();
     if n > 32 { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    let n = v.digest.len();
+    if n > 135 { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    if !v.digest.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b':' || c == b'_' || c == b'.' || c == b'-') { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
     out.push(b'{');
     out.push(b'\n');
     pad(out, depth + 1);
@@ -319,6 +326,22 @@ fn enc_download_row(out: &mut ::std::vec::Vec<u8>, v: &DownloadRow, depth: i32) 
         esc(out, "refusal");
         out.extend_from_slice(b": ");
         esc(out, &v.refusal);
+    }
+    if !v.updated_at.is_empty() {
+        out.push(b',');
+        out.push(b'\n');
+        pad(out, depth + 1);
+        esc(out, "updated_at");
+        out.extend_from_slice(b": ");
+        esc(out, &write_timestamp(&v.updated_at));
+    }
+    if !v.digest.is_empty() {
+        out.push(b',');
+        out.push(b'\n');
+        pad(out, depth + 1);
+        esc(out, "digest");
+        out.extend_from_slice(b": ");
+        esc(out, &v.digest);
     }
     out.push(b'\n');
     pad(out, depth);
@@ -804,6 +827,100 @@ fn decode_list<T>(
     Ok(out)
 }
 
+fn digits(s: &[u8], i: usize, n: usize) -> bool {
+    s.len() >= i + n && s[i..i + n].iter().all(|c| c.is_ascii_digit())
+}
+
+fn date_part(s: &[u8]) -> bool {
+    s.len() >= 19
+        && digits(s, 0, 4) && s[4] == b'-' && digits(s, 5, 2) && s[7] == b'-' && digits(s, 8, 2)
+        && digits(s, 11, 2) && s[13] == b':' && digits(s, 14, 2) && s[16] == b':' && digits(s, 17, 2)
+}
+
+/// [DEF-G1] rfc3339-wide: what a reader accepts. Any fraction of one to nine
+/// digits or none, either case of the separators, and a numeric offset.
+fn lexical_timestamp(text: &str) -> bool {
+    let s = text.as_bytes();
+    if !date_part(s) || (s[10] != b'T' && s[10] != b't') {
+        return false;
+    }
+    let mut i = 19;
+    if i < s.len() && s[i] == b'.' {
+        i += 1;
+        let start = i;
+        while i < s.len() && s[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i - start < 1 || i - start > 9 {
+            return false;
+        }
+    }
+    if i >= s.len() {
+        return false;
+    }
+    if s[i] == b'Z' || s[i] == b'z' {
+        return i + 1 == s.len();
+    }
+    if s[i] != b'+' && s[i] != b'-' {
+        return false;
+    }
+    s.len() == i + 6 && digits(s, i + 1, 2) && s[i + 3] == b':' && digits(s, i + 4, 2)
+}
+
+/// [DEF-G2] rfc3339-micros: what a writer emits. Exactly six fractional digits,
+/// upper-case separators, UTC.
+fn micros_timestamp(text: &str) -> bool {
+    text.len() == 27 && normalized_timestamp(text) == text
+}
+
+fn read_timestamp(r: &mut Reader) -> ::std::result::Result<::std::string::String, Refusal> {
+    let at = r.pos;
+    let s = r.string()?;
+    if !wide_timestamp(&s) {
+        r.pos = at;
+        return r.refuse("bad_timestamp");
+    }
+    Ok(s)
+}
+
+fn timestamp_number(s: &[u8], at: usize, n: usize) -> i32 {
+    s[at..at+n].iter().fold(0, |v,c| v*10+i32::from(c-b'0'))
+}
+fn timestamp_days(y: i32, m: i32) -> i32 {
+    if m==2 {return if y%4==0 && (y%100!=0 || y%400==0) {29} else {28};}
+    if m==4 || m==6 || m==9 || m==11 {30} else {31}
+}
+fn normalized_timestamp(text: &str) -> ::std::string::String {
+    if !lexical_timestamp(text) {return ::std::string::String::new();}
+    let s=text.as_bytes();
+    let (mut y,mut m,mut d)=(timestamp_number(s,0,4),timestamp_number(s,5,2),timestamp_number(s,8,2));
+    let (h,minute,sec)=(timestamp_number(s,11,2),timestamp_number(s,14,2),timestamp_number(s,17,2));
+    if !(1..=12).contains(&m) || !(1..=timestamp_days(y,m)).contains(&d) || h>23 || minute>59 || sec>59 {return ::std::string::String::new();}
+    let mut i=19; let mut fraction=&s[0..0];
+    if s[i]==b'.' {i+=1; let start=i; while s[i].is_ascii_digit() {i+=1;} fraction=&s[start..i];}
+    let mut total=h*60+minute;
+    if s[i]==b'+' || s[i]==b'-' {
+        let (oh,om)=(timestamp_number(s,i+1,2),timestamp_number(s,i+4,2));
+        if oh>23 || om>59 {return ::std::string::String::new();}
+        total += (if s[i]==b'+' {-1} else {1})*(oh*60+om);
+    }
+    if total<0 {total+=1440; d-=1;} else if total>=1440 {total-=1440; d+=1;}
+    if d==0 {m-=1; if m==0 {y-=1; m=12;} d=timestamp_days(y,m);}
+    if d>timestamp_days(y,m) {d=1; m+=1; if m==13 {y+=1; m=1;}}
+    if !(0..=9999).contains(&y) {return ::std::string::String::new();}
+    let mut out=*b"0000-00-00T00:00:00.000000Z";
+    let mut put=|at: usize,width: usize,mut value: i32| {for k in (0..width).rev() {out[at+k]=b'0'+(value%10) as u8; value/=10;}};
+    put(0,4,y); put(5,2,m); put(8,2,d); put(11,2,total/60); put(14,2,total%60); put(17,2,sec);
+    let kept=fraction.len().min(6); out[20..20+kept].copy_from_slice(&fraction[..kept]);
+    ::std::string::String::from_utf8(out.to_vec()).unwrap()
+}
+fn wide_timestamp(text: &str) -> bool {!normalized_timestamp(text).is_empty()}
+fn write_timestamp(text: &str) -> ::std::string::String {
+    let result=normalized_timestamp(text);
+    assert!(!result.is_empty(), "bad_timestamp");
+    result
+}
+
 fn decode_download_row(r: &mut Reader) -> ::std::result::Result<DownloadRow, Refusal> {
     if r.at() != b'{' {
         return r.refuse("wrong_type");
@@ -828,6 +945,8 @@ fn decode_download_row(r: &mut Reader) -> ::std::result::Result<DownloadRow, Ref
     let mut field_label: ::std::string::String = ::std::default::Default::default();
     let mut field_failure: ::std::option::Option<OAImported2> = None;
     let mut field_refusal: ::std::string::String = ::std::default::Default::default();
+    let mut field_updated_at: ::std::string::String = ::std::default::Default::default();
+    let mut field_digest: ::std::string::String = ::std::default::Default::default();
     let mut seen: u32 = 0;
     r.skip_ws();
     if r.at() != b'}' {
@@ -970,6 +1089,20 @@ fn decode_download_row(r: &mut Reader) -> ::std::result::Result<DownloadRow, Ref
                     seen |= 131072;
                     field_refusal = r.string()?;
                 }
+                "updated_at" => {
+                    if seen & 262144 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 262144;
+                    field_updated_at = read_timestamp(r)?;
+                }
+                "digest" => {
+                    if seen & 524288 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 524288;
+                    field_digest = r.string()?;
+                }
                 _ => {
                     return r.refuse("unknown_field");
                 }
@@ -1008,6 +1141,9 @@ fn decode_download_row(r: &mut Reader) -> ::std::result::Result<DownloadRow, Ref
     if n != 0 && !(1..=256).contains(&n) { return r.refuse("bad_value"); }
     let n = field_refusal.len();
     if n > 32 { return r.refuse("bad_value"); }
+    let n = field_digest.len();
+    if n > 135 { return r.refuse("bad_value"); }
+    if !field_digest.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b':' || c == b'_' || c == b'.' || c == b'-') { return r.refuse("bad_value"); }
     let Some(field_state) = field_state.as_deref().and_then(OaImported0::from_wire) else {
         return r.refuse("bad_enum");
     };
@@ -1030,6 +1166,8 @@ fn decode_download_row(r: &mut Reader) -> ::std::result::Result<DownloadRow, Ref
         label: field_label,
         failure: field_failure,
         refusal: field_refusal,
+        updated_at: field_updated_at,
+        digest: field_digest,
     })
 }
 
@@ -1735,17 +1873,18 @@ pub trait DownloadOperator {
     /// and to this listing, and never continues another listing nor theirs it.
     /// Each call reads at most 256 records, counting every node of every unit
     /// it scans, skipped units included; a page ends at a unit boundary. Each
-    /// call is decided by the rule abstraction.download/operator.read on
+    /// call is gated by abstraction.download/operator.read on resource
     /// abstraction.download/operator@1 before any record is read (DL-O2). An
     /// earlier runtime serves no abstraction.download/operator@1: resolution
     /// finds no provider, or its endpoint answers unknown_service.
     fn list_downloads(&self, cursor: ::std::string::String, limit: i64) -> ::std::result::Result<DownloadPage, Self::Error>;
     /// Raise every unfinished download in the unit holding this id to
-    /// interactive, outside its app's four (DL-R52), as the Panel's Download
-    /// now does. The id follows CancelOperation's rules, and the raise reaches
-    /// what PauseOperation reaches. It leaves intent unchanged and cannot be
-    /// lowered. Unsupported: the unit holds no unfinished download. Each call
-    /// is decided by the rule abstraction.download/schedule.raise on
+    /// interactive, outside its application's limit of four interactive jobs
+    /// (DL-R52), as the Panel's Download now does. The id follows
+    /// CancelOperation's rules, and the raise reaches what PauseOperation
+    /// reaches. It leaves intent unchanged and cannot be lowered. Unsupported:
+    /// the unit holds no unfinished download. Each call is gated by
+    /// abstraction.download/schedule.raise on resource
     /// abstraction.download/operator@1 before any record is read (DL-O3). An
     /// earlier runtime serves no abstraction.download/operator@1: resolution
     /// finds no provider, or its endpoint answers unknown_service.
@@ -1988,6 +2127,16 @@ pub fn decode_download_page_document(data: &[u8]) -> ::std::result::Result<Downl
 /// Items generated crates that include this one, and conformance drivers,
 /// reach. Nothing here is API; it may change in any release.
 pub mod internal {
+    /// [DEF-G2] rfc3339-micros: what a writer emits.
+    pub fn micros_timestamp(text: &str) -> bool {
+        super::micros_timestamp(text)
+    }
+
+    /// [DEF-G2] rfc3339-wide: what a reader accepts.
+    pub fn wide_timestamp(text: &str) -> bool {
+        super::wide_timestamp(text)
+    }
+
     pub fn decode_download_row_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(super::DownloadRow, usize), super::Refusal> {
         super::decode_download_row_at(data, depth, limit)
     }

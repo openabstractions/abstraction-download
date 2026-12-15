@@ -1331,6 +1331,12 @@ type ChosenState struct {
 // reads the digest's state and resumes a pending copy. This does not depend
 // on the ordinary Keep setting or queue limits.
 func KeepChosen(source, sha string, bounds []provenance.Bound) (ChosenState, error) {
+	return keepChosen(source, sha, bounds, false)
+}
+
+// keepChosen is KeepChosen; a keepRule copy is dropped at write time while
+// Keep a copy of new downloads is off.
+func keepChosen(source, sha string, bounds []provenance.Bound, keepRule bool) (ChosenState, error) {
 	if !validSHA256Hex(sha) {
 		return ChosenState{}, errBadDigest
 	}
@@ -1350,7 +1356,7 @@ func KeepChosen(source, sha string, bounds []provenance.Bound) (ChosenState, err
 			logf("not kept %s: %v", sha, errUnreadableProvenance)
 			return ChosenState{}, errUnreadableProvenance
 		}
-		if err := queueChosen(queue, folder, sha, source, bounds); err != nil {
+		if err := queueChosen(queue, folder, sha, source, bounds, keepRule); err != nil {
 			return ChosenState{}, err
 		}
 	}
@@ -1518,6 +1524,7 @@ func pauseWriteBack() {
 // one more pass. Otherwise the writer starts on its own goroutine: the
 // reader may hold the queue's or the observer's lock.
 func settingReadable() {
+	retryDeferredMembers()
 	if !archiveFolderUnavailable.CompareAndSwap(true, false) {
 		return
 	}
@@ -2036,6 +2043,105 @@ func (Service) FillResume(ctx context.Context, digest string, size int64, partia
 	defer hold()()
 	return FillResume(ctx, Want{SHA256: sha, Bytes: size}, partial, allow, opening, progress)
 }
+
+// KeepModelMember queues a delivered confirmed model member as a chosen
+// copy at any size. An automatic member is kept only while Keep a copy of new
+// downloads here is on; an accepted offer member is always kept.
+func (Service) KeepModelMember(_ string, final, digest string, bounds []provenance.Bound, automatic bool) {
+	sha, ok := digestHex(digest)
+	if !ok {
+		return
+	}
+	if bounds == nil {
+		bounds = []provenance.Bound{}
+	}
+	keepMember(memberKeep{final: final, sha: sha, bounds: bounds, automatic: automatic})
+}
+
+// HasModelMember reports whether the archive folder holds digest or the
+// chosen queue holds a copy of it. An unreadable or unset folder answers
+// false.
+func (Service) HasModelMember(digest string) bool {
+	sha, ok := digestHex(digest)
+	if !ok {
+		return false
+	}
+	folder, known := currentFolder()
+	if !known || folder == "" {
+		return false
+	}
+	if entry, err := entryPath(folder, sha); err == nil {
+		if info, err := os.Stat(entry); err == nil && info.Mode().IsRegular() {
+			return true
+		}
+	}
+	queue, err := queueDir()
+	if err != nil {
+		return false
+	}
+	_, err = readChosen(queue, sha)
+	return err == nil
+}
+
+// memberKeep is one confirmed model member waiting for the archive setting.
+type memberKeep struct {
+	final, sha string
+	bounds     []provenance.Bound
+	automatic  bool
+}
+
+var deferredKeeps struct {
+	sync.Mutex
+	items []memberKeep
+}
+
+// keepMember queues m as a chosen copy. With the archive setting
+// unreadable it holds m and queues it again once a reading succeeds.
+func keepMember(m memberKeep) {
+	if _, known := currentFolder(); !known {
+		deferMember(m)
+		return
+	}
+	if m.automatic && !KeepCopies() {
+		return
+	}
+	if _, err := keepChosen(m.final, m.sha, m.bounds, m.automatic); err != nil {
+		if errors.Is(err, errFolderUnreadable) {
+			deferMember(m)
+			return
+		}
+		logf("not kept %s: %v", m.sha, err)
+	}
+}
+
+func deferMember(m memberKeep) {
+	deferredKeeps.Lock()
+	deferredKeeps.items = append(deferredKeeps.items, m)
+	deferredKeeps.Unlock()
+	pauseWriteBack()
+}
+
+// retryDeferredMembers queues every held member again on its own goroutine.
+func retryDeferredMembers() {
+	deferredKeeps.Lock()
+	items := deferredKeeps.items
+	deferredKeeps.items = nil
+	deferredKeeps.Unlock()
+	if len(items) == 0 {
+		return
+	}
+	go func() {
+		for _, m := range items {
+			keepMember(m)
+		}
+		if retriedMembers != nil {
+			retriedMembers()
+		}
+	}()
+}
+
+// retriedMembers lets tests see a retry of held members finish.
+var retriedMembers func()
 
 // KeepBounded is Keep writing bounds beside the copy (DL-R54).
 func (s Service) KeepBounded(operation, final, digest string, bounds []provenance.Bound) {

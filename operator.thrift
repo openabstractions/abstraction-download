@@ -1,6 +1,8 @@
 namespace * abstraction.download.operators
 include "../abstraction-job/acceptance.thrift"
 
+typedef string timestamp (write = "rfc3339-micros", read = "rfc3339-wide")
+
 // The person's view of every app's downloads, on the job provider endpoint:
 // one row per unit of work that holds a download, naming the app that asked,
 // with the live rate, ETA, class and waiting reason the download service
@@ -22,12 +24,13 @@ refusal {
   4: wrong_type (stage = "grammar")
   5: depth_exceeded (stage = "grammar")
   6: duplicate_key (stage = "grammar")
-  7: duplicate_field (stage = "structure")
-  8: unknown_field (stage = "structure")
-  9: missing_field (stage = "structure")
- 10: bad_enum (stage = "structure")
- 11: bad_value (stage = "structure")
- 12: trailing_bytes (stage = "document")
+  7: bad_timestamp (stage = "grammar")
+  8: duplicate_field (stage = "structure")
+  9: unknown_field (stage = "structure")
+ 10: missing_field (stage = "structure")
+ 11: bad_enum (stage = "structure")
+ 12: bad_value (stage = "structure")
+ 13: trailing_bytes (stage = "document")
 }
 
 // The rights actions the download operator enforces (DL-O1). Each names the
@@ -59,7 +62,9 @@ struct DownloadRow {
   16: optional string label (omit = "absent", length = "1..256")
   17: optional acceptance.WorkFailure failure (omit = "absent")
   18: optional string refusal (omit = "zero", length = "..32")
-} (unknown_fields = "refuse", doc="One unit of work holding a download operation (DL-O2). Head, group, state, progress, complete, cancellation_requested, label and failure are the JOB-Y10 unit's. Application_title is the display title of the application that submitted the unit, never a path, account or subject. Operations counts the unit's download operations. Schedule_class is the highest class among its unfinished downloads, and raised is true when the person raised it (DL-O3). Paused is true when every unfinished download carries pause intent. Bytes_per_second sums the DL-R59 rates of its transferring downloads; seconds_left is its bytes left at that rate, zero when unknown. Waiting is the first unfinished download's word with pool:ahead:<n> in full (DL-R60), and reason its plain words (DL-O4). Refusal is the egress rule from refusal_rules that failed the unit. A row carries no host, locator, credential name, path, subject or account.")
+  19: optional timestamp updated_at (omit = "zero")
+  20: optional string digest (omit = "zero", length = "..135", pattern = "ascii_lower_token")
+} (unknown_fields = "refuse", doc="One unit of work holding a download job (DL-O2). Head, group, state, progress, complete, cancellation_requested, label and failure are the JOB-Y10 unit's. Application_title is the display title of the application that submitted the unit, never a path, account or subject. Operations counts the unit's download jobs. Schedule_class is the highest class among its unfinished downloads, and raised is true when the person raised it (DL-O3). Paused is true when every unfinished download carries pause intent. Bytes_per_second sums the DL-R59 rates of its transferring downloads; seconds_left is its bytes left at that rate, zero when unknown. Waiting is the first unfinished download's word with pool:ahead:<n> in full (DL-R60), and reason its plain words (DL-O4). Refusal is the egress rule from refusal_rules that failed the unit. Updated_at is when the unit last changed: for a unit that ended, when it ended. Digest names the content of a unit that holds one completed download. A row carries no host, locator, credential name, path, subject or account.")
 
 struct DownloadPage {
   1: required acceptance.InventoryOutcome outcome
@@ -69,6 +74,6 @@ struct DownloadPage {
 } (document = "true", unknown_fields = "refuse", doc="Rows of every caller scope's units that hold a download, each once at its head, in ListAccountUnits' weak traversal order. Only page carries rows; an empty page that scanned records still advances. A noncomplete page always has a next cursor; complete pages have empty next. Refusals carry no rows, empty next and complete=false (DL-O2).")
 
 service DownloadOperator {
-  DownloadPage ListDownloads(1: string cursor (length = "0..128"), 2: i64 limit) (readonly = "true", doc="List the units of work holding a download, of every caller scope, one row per unit at its head, under ListAccountUnits' limit, session, replay and gap rules; limit is 1..64 rows. The cursor is bound to the caller and to this listing, and never continues another listing nor theirs it. Each call reads at most 256 records, counting every node of every unit it scans, skipped units included; a page ends at a unit boundary. Each call is decided by the rule abstraction.download/operator.read on abstraction.download/operator@1 before any record is read (DL-O2). An earlier runtime serves no abstraction.download/operator@1: resolution finds no provider, or its endpoint answers unknown_service.")
-  acceptance.OperatorIntent RaiseOperation(1: acceptance.OperationRef operation_id) (idempotent = "true", doc="Raise every unfinished download in the unit holding this id to interactive, outside its app's four (DL-R52), as the Panel's Download now does. The id follows CancelOperation's rules, and the raise reaches what PauseOperation reaches. It leaves intent unchanged and cannot be lowered. Unsupported: the unit holds no unfinished download. Each call is decided by the rule abstraction.download/schedule.raise on abstraction.download/operator@1 before any record is read (DL-O3). An earlier runtime serves no abstraction.download/operator@1: resolution finds no provider, or its endpoint answers unknown_service.")
+  DownloadPage ListDownloads(1: string cursor (length = "0..128"), 2: i64 limit) (readonly = "true", doc="List the units of work holding a download, of every caller scope, one row per unit at its head, under ListAccountUnits' limit, session, replay and gap rules; limit is 1..64 rows. The cursor is bound to the caller and to this listing, and never continues another listing nor theirs it. Each call reads at most 256 records, counting every node of every unit it scans, skipped units included; a page ends at a unit boundary. Each call is gated by abstraction.download/operator.read on resource abstraction.download/operator@1 before any record is read (DL-O2). An earlier runtime serves no abstraction.download/operator@1: resolution finds no provider, or its endpoint answers unknown_service.")
+  acceptance.OperatorIntent RaiseOperation(1: acceptance.OperationRef operation_id) (idempotent = "true", doc="Raise every unfinished download in the unit holding this id to interactive, outside its application's limit of four interactive jobs (DL-R52), as the Panel's Download now does. The id follows CancelOperation's rules, and the raise reaches what PauseOperation reaches. It leaves intent unchanged and cannot be lowered. Unsupported: the unit holds no unfinished download. Each call is gated by abstraction.download/schedule.raise on resource abstraction.download/operator@1 before any record is read (DL-O3). An earlier runtime serves no abstraction.download/operator@1: resolution finds no provider, or its endpoint answers unknown_service.")
 } (wire_name = "abstraction.download/operator@1", doc="The person's account-wide view of downloads and their raise, on the job provider endpoint. Every call asks the configured rights decision, with no cached permit; with none every call is forbidden, and a decision that cannot be obtained is unavailable and reads or changes nothing (DL-O1).")

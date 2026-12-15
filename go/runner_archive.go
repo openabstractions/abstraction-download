@@ -26,10 +26,65 @@ type DownloadArchive interface {
 	Keep(operation, final, digest string)
 }
 
-// ModelKeepArchive stages confirmed bytes before delivery can release them.
-type ModelKeepArchive interface {
-	StageModelKeep(ctx context.Context, operation, source, digest string, size int64, bounds []Bound, automatic bool,
-		clone func(source, destination string) error, reserve func(folder string, size int64) error, progress func(int64)) error
+// ModelMemberArchive copies a delivered confirmed model member into the
+// archive at any size. An automatic member, one a model set pins, follows
+// Keep a copy of new downloads; an accepted offer member is the person's
+// explicit choice and is always kept.
+type ModelMemberArchive interface {
+	KeepModelMember(operation, final, digest string, bounds []Bound, automatic bool)
+	// HasModelMember reports whether the archive holds digest or a queued
+	// copy of it. An unreadable archive setting answers false.
+	HasModelMember(digest string) bool
+}
+
+// RecoverModelKeeps queues the archive copy of every delivered confirmed
+// model member whose copy and queued record are both missing. A runtime
+// stopped between delivery and its archive record finishes the keep at its
+// next start. It answers the number of members queued again.
+func (r *Runner) RecoverModelKeeps(ctx context.Context) int {
+	members, ok := r.Archive.(ModelMemberArchive)
+	if !ok || r.ClassifyModelMember == nil {
+		return 0
+	}
+	all, _, err := readable(r.Store.List())
+	if err != nil {
+		return 0
+	}
+	n := 0
+	for _, rec := range all {
+		if ctx.Err() != nil {
+			return n
+		}
+		if rec.Kind != Kind || rec.Delegated() || rec.State != job.StateTransferred && rec.State != job.StateComplete {
+			continue
+		}
+		spec, err := SpecOf(rec)
+		if err != nil || !strings.HasPrefix(spec.Artifact.Digest, "sha256:") || members.HasModelMember(spec.Artifact.Digest) {
+			continue
+		}
+		_, final, err := LocalSink(r.Store, rec.ID, spec.Sink)
+		if err != nil {
+			continue
+		}
+		info, err := os.Stat(final)
+		if err != nil || !info.Mode().IsRegular() || spec.Artifact.Size > 0 && info.Size() != spec.Artifact.Size {
+			continue
+		}
+		member, err := r.modelArchiveMember(ctx, rec.ID, Artifact{Digest: spec.Artifact.Digest, Size: info.Size()})
+		if err != nil || member == ModelArchiveUnconfirmed {
+			continue
+		}
+		bounds, ok := recordBounds(rec, spec)
+		if !ok {
+			continue
+		}
+		members.KeepModelMember(rec.ID, final, spec.Artifact.Digest, r.stampAccount(rec.ID, spec.Artifact.Digest, bounds), member == ModelArchivePinned)
+		n++
+	}
+	if n > 0 && r.Logf != nil {
+		r.Logf("download archive: queued %d delivered model members again at start", n)
+	}
+	return n
 }
 
 // ResumableArchive is a BoundedArchive that keeps what it copied after a

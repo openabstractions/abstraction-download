@@ -7,7 +7,7 @@ import (
 
 // The rate is the bytes of the last 5 s of transfer time, shown once 3 s
 // exist; a pause stops the clock, so the rate and ETA carry on when the
-// transfer resumes [DL-R59].
+// transfer resumes.
 func TestLiveRateIsSmoothedOverTransferTime(t *testing.T) {
 	now := time.Unix(1_000_000, 0)
 	live := &LiveDownloads{now: func() time.Time { return now }}
@@ -48,6 +48,123 @@ func TestLiveRateIsSmoothedOverTransferTime(t *testing.T) {
 	live.end("job")
 	if _, ok := live.Progress("job"); ok {
 		t.Fatal("an ended job keeps its progress")
+	}
+}
+
+// A large transfer's ETA is within 15% of the time the rest takes, from its
+// first 10% on, across a change of the line's rate halfway through.
+// The meter reads an injected clock, and bytes arrive at exactly
+// the line's rate on that clock, so the reference times are exact. After the
+// change the reference is the time the transfer then took; before it, the
+// time the rest takes at the rate then in force. The RateWindow after the
+// change and the last 5% of bytes are left out of the bound.
+func TestLiveETAStaysWithinBoundAcrossARateChange(t *testing.T) {
+	const size, before, after = 64 << 20, 4 << 20, 5 << 19
+	const tick = 10 * time.Millisecond
+	now := time.Unix(1_000_000, 0)
+	live := &LiveDownloads{now: func() time.Time { return now }}
+	m := live.begin("job", 0, size)
+	type sample struct {
+		at   time.Time
+		done int64
+		eta  time.Duration
+	}
+	var (
+		samples []sample
+		changed time.Time
+		sent    int64
+	)
+	start := now
+	for i := 0; sent < size; i++ {
+		rate := int64(before)
+		if !changed.IsZero() {
+			rate = after
+		}
+		n := min(rate*int64(tick)/int64(time.Second), size-sent)
+		now = now.Add(tick)
+		m.add(n)
+		sent += n
+		if changed.IsZero() && sent >= size/2 {
+			changed = now
+		}
+		if i%10 == 9 {
+			p, _ := live.Progress("job")
+			samples = append(samples, sample{at: now, done: p.Done, eta: p.ETA})
+		}
+	}
+	end := now
+	checked := 0
+	for _, s := range samples {
+		if s.done < size/10 || s.done > size*95/100 {
+			continue
+		}
+		if s.at.Sub(start) >= RateWarmup+time.Second && s.eta == 0 {
+			t.Fatalf("no ETA at %s with %d of %d bytes", s.at.Sub(start), s.done, size)
+		}
+		if s.eta == 0 {
+			continue
+		}
+		reference := end.Sub(s.at)
+		if s.at.Before(changed) {
+			reference = time.Duration(float64(size-s.done) / before * float64(time.Second))
+		} else if s.at.Before(changed.Add(RateWindow)) {
+			continue
+		}
+		checked++
+		if e := (s.eta - reference).Abs().Seconds() / reference.Seconds(); e > 0.15 {
+			t.Errorf("at %s, %d%% done, the ETA read %s; the rest took %s (%.0f%% off)",
+				s.at.Sub(start), s.done*100/size, s.eta, reference, 100*e)
+		}
+	}
+	if checked < 50 {
+		t.Fatalf("only %d samples were checked", checked)
+	}
+}
+
+// A transfer paused for interactive work shows its ETA again as soon as it
+// resumes, within 15% of the time the rest takes, from the rate it had: a
+// pause does not start the measurement over. The meter reads an
+// injected clock, and bytes arrive at exactly the line's rate on it.
+func TestLiveETACarriesAcrossAPause(t *testing.T) {
+	const size, rate = 32 << 20, 4 << 20
+	const tick = 10 * time.Millisecond
+	now := time.Unix(1_000_000, 0)
+	live := &LiveDownloads{now: func() time.Time { return now }}
+	m := live.begin("job", 0, size)
+	var sent int64
+	move := func(d time.Duration) {
+		for end := now.Add(d); now.Before(end) && sent < size; {
+			n := min(rate*int64(tick)/int64(time.Second), size-sent)
+			now = now.Add(tick)
+			m.add(n)
+			sent += n
+		}
+	}
+	move(4 * time.Second)
+	m.stop(now)
+	now = now.Add(2 * time.Second)
+	m = live.begin("job", m.read(now).Done, 0)
+	resumed := now
+	type sample struct {
+		at  time.Time
+		eta time.Duration
+	}
+	var samples []sample
+	for now.Sub(resumed) < 2*time.Second {
+		p, _ := live.Progress("job")
+		samples = append(samples, sample{at: now, eta: p.ETA})
+		move(100 * time.Millisecond)
+	}
+	move(time.Hour)
+	end := now
+	for _, s := range samples {
+		if s.eta == 0 {
+			t.Fatalf("%s after the resume the transfer shows no ETA", s.at.Sub(resumed))
+		}
+		rest := end.Sub(s.at)
+		if e := (s.eta - rest).Abs().Seconds() / rest.Seconds(); e > 0.15 {
+			t.Errorf("%s after the resume the ETA read %s and the rest took %s (%.0f%% off)", s.at.Sub(resumed), s.eta, rest, 100*e)
+		}
 	}
 }
 

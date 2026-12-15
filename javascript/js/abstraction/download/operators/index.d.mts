@@ -18,9 +18,9 @@ export declare class DispatchError extends Error {
 /** The person's account-wide view of downloads and their raise, on the job provider endpoint. Every call asks the configured rights decision, with no cached permit; with none every call is forbidden, and a decision that cannot be obtained is unavailable and reads or changes nothing (DL-O1). */
 export declare class DownloadOperatorClient {
   constructor(transport: FrameTransport);
-  /** List the units of work holding a download, of every caller scope, one row per unit at its head, under ListAccountUnits' limit, session, replay and gap rules; limit is 1..64 rows. The cursor is bound to the caller and to this listing, and never continues another listing nor theirs it. Each call reads at most 256 records, counting every node of every unit it scans, skipped units included; a page ends at a unit boundary. Each call is decided by the rule abstraction.download/operator.read on abstraction.download/operator@1 before any record is read (DL-O2). An earlier runtime serves no abstraction.download/operator@1: resolution finds no provider, or its endpoint answers unknown_service. */
+  /** List the units of work holding a download, of every caller scope, one row per unit at its head, under ListAccountUnits' limit, session, replay and gap rules; limit is 1..64 rows. The cursor is bound to the caller and to this listing, and never continues another listing nor theirs it. Each call reads at most 256 records, counting every node of every unit it scans, skipped units included; a page ends at a unit boundary. Each call is gated by abstraction.download/operator.read on resource abstraction.download/operator@1 before any record is read (DL-O2). An earlier runtime serves no abstraction.download/operator@1: resolution finds no provider, or its endpoint answers unknown_service. */
   listDownloads(cursor: string, limit: bigint): Promise<DownloadPage>;
-  /** Raise every unfinished download in the unit holding this id to interactive, outside its app's four (DL-R52), as the Panel's Download now does. The id follows CancelOperation's rules, and the raise reaches what PauseOperation reaches. It leaves intent unchanged and cannot be lowered. Unsupported: the unit holds no unfinished download. Each call is decided by the rule abstraction.download/schedule.raise on abstraction.download/operator@1 before any record is read (DL-O3). An earlier runtime serves no abstraction.download/operator@1: resolution finds no provider, or its endpoint answers unknown_service. */
+  /** Raise every unfinished download in the unit holding this id to interactive, outside its application's limit of four interactive jobs (DL-R52), as the Panel's Download now does. The id follows CancelOperation's rules, and the raise reaches what PauseOperation reaches. It leaves intent unchanged and cannot be lowered. Unsupported: the unit holds no unfinished download. Each call is gated by abstraction.download/schedule.raise on resource abstraction.download/operator@1 before any record is read (DL-O3). An earlier runtime serves no abstraction.download/operator@1: resolution finds no provider, or its endpoint answers unknown_service. */
   raiseOperation(operationId: string): Promise<dependencyAcceptance.OperatorIntent>;
 }
 
@@ -38,19 +38,21 @@ export interface DownloadPage {
   complete: boolean;
 }
 
-// One unit of work holding a download operation (DL-O2). Head, group, state,
+// One unit of work holding a download job (DL-O2). Head, group, state,
 // progress, complete, cancellation_requested, label and failure are the JOB-Y10
 // unit's. Application_title is the display title of the application that
 // submitted the unit, never a path, account or subject. Operations counts the
-// unit's download operations. Schedule_class is the highest class among its
+// unit's download jobs. Schedule_class is the highest class among its
 // unfinished downloads, and raised is true when the person raised it (DL-O3).
 // Paused is true when every unfinished download carries pause intent.
 // Bytes_per_second sums the DL-R59 rates of its transferring downloads;
 // seconds_left is its bytes left at that rate, zero when unknown. Waiting is
 // the first unfinished download's word with pool:ahead:<n> in full (DL-R60),
 // and reason its plain words (DL-O4). Refusal is the egress rule from
-// refusal_rules that failed the unit. A row carries no host, locator,
-// credential name, path, subject or account.
+// refusal_rules that failed the unit. Updated_at is when the unit last changed:
+// for a unit that ended, when it ended. Digest names the content of a unit that
+// holds one completed download. A row carries no host, locator, credential
+// name, path, subject or account.
 export interface DownloadRow {
   head: string;
   group: boolean;
@@ -70,6 +72,8 @@ export interface DownloadRow {
   label: string;
   failure: dependencyAcceptance.WorkFailure | null;
   refusal: string;
+  updatedAt: string;
+  digest: string;
 }
 
 // JsonRecords maps each record name toJson and fromJson take to its type.
@@ -80,7 +84,7 @@ export interface JsonRecords {
 
 export declare class Refusal extends Error {
   constructor(word: string, offset: number);
-  word: "malformed" | "bad_string" | "number_spelling" | "wrong_type" | "depth_exceeded" | "duplicate_key" | "duplicate_field" | "unknown_field" | "missing_field" | "bad_enum" | "bad_value" | "trailing_bytes";
+  word: "malformed" | "bad_string" | "number_spelling" | "wrong_type" | "depth_exceeded" | "duplicate_key" | "bad_timestamp" | "duplicate_field" | "unknown_field" | "missing_field" | "bad_enum" | "bad_value" | "trailing_bytes";
   offset: number;
 }
 

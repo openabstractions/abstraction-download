@@ -41,6 +41,9 @@ type Runner struct {
 
 	Store    job.Store
 	Fetchers *Fetchers
+	// Lifetime is how long after its creation a job keeps being retried
+	// after transient failures; zero means DefaultLifetime.
+	Lifetime time.Duration
 	// Wake maintains resource wake while this runner owns a job. A service may
 	// supply an operation-scoped holder backed by its authenticated journal.
 	Wake job.Holder
@@ -356,6 +359,11 @@ func (r *Runner) Run(ctx context.Context, id string) error {
 		if r.Terminal != nil && r.Terminal(err) {
 			err = Terminal(err)
 		}
+		// A retryable failure whose next attempt would start after the
+		// caller's deadline or the job's lifetime ends the job instead.
+		if !Permanent(err) {
+			err = r.endRetries(ctx, rec, err)
+		}
 		// A host that asked for a wait decides when this job is tried
 		// again, in place of the backoff [DL-R49].
 		if until := serverWait(err); !until.IsZero() {
@@ -554,6 +562,9 @@ func (r *Runner) run(ctx context.Context, rec *job.Record, epoch int64) error {
 			return err
 		}
 		if err := spaceCheck(filepath.Dir(partial), max(0, spec.Artifact.Size-have.Total())); err != nil {
+			if rec.Progress.Done > 0 && errors.Is(err, ErrDiskFloor) {
+				return spaceWait{err.Error()}
+			}
 			return err
 		}
 	}
@@ -683,33 +694,23 @@ func (r *Runner) run(ctx context.Context, rec *job.Record, epoch int64) error {
 		}
 	}
 
+	if stage == nil && !filled {
+		r.hashes.keepDigest(rec.ID, partial, got)
+	}
+
+	// Delivery renames the proven bytes into place, and copies them when the
+	// destination is on another volume. The keeper holds the lease while that
+	// work reports progress and lets go before the record write. A reused
+	// stage holds its own lease in deliverReuse.
+	// The archive copies from the delivered result afterwards and never
+	// holds a second local copy.
 	var member ModelArchiveMember
 	var bounds []Bound
-	if archive, ok := r.Archive.(ModelKeepArchive); ok && !filled && stage == nil {
-		artifact := Artifact{Digest: spec.Artifact.Digest, Size: total}
-		member, err = r.modelArchiveMember(ctx, rec.ID, artifact)
-		if err == nil && member != ModelArchiveUnconfirmed {
-			bounds = r.stampAccount(rec.ID, spec.Artifact.Digest, marks.bounds(recordSpec))
-			stageCtx, keep := r.keep(ctx, rec.ID, epoch)
-			stageIntent := r.watchRunIntent(stageCtx, rec.ID, epoch, intent, stop)
-			err = archive.StageModelKeep(stageCtx, rec.ID, partial, artifact.Digest, total, bounds,
-				member == ModelArchivePinned, cloneInto, r.CheckWriteSpace, func(int64) { keep.beat() })
-			if fence := errors.Join(stageIntent(), keep.stop()); fence != nil {
-				return errors.Join(err, fence)
-			}
-			if want := asked.Load(); want != nil {
-				return r.honour(*want, rec.ID, epoch)
-			}
-		}
-		if err != nil {
-			if syncErr := syncPath(partial); syncErr != nil {
-				return errors.Join(err, syncErr)
-			}
-			r.keepProven(rec.ID, epoch, total, seen)
-			if errors.Is(err, ErrDiskFloor) {
-				return fmt.Errorf("model archive staging waits for local disk space: %v", err)
-			}
-			return err
+	if !filled && r.Archive != nil {
+		if found, err := r.modelArchiveMember(ctx, rec.ID, Artifact{Digest: spec.Artifact.Digest, Size: total}); err == nil {
+			member = found
+		} else if r.Logf != nil {
+			r.Logf("download %s: archive membership unread, kept as an ordinary copy: %v", rec.ID, err)
 		}
 	}
 	if stage != nil {
@@ -720,8 +721,25 @@ func (r *Runner) run(ctx context.Context, rec *job.Record, epoch int64) error {
 		if want != job.WantRun {
 			return r.honour(want, rec.ID, epoch)
 		}
-	} else if err := deliverWithSpaceCheck(partial, final, total, spaceCheck, checkSink); err != nil {
-		return err
+	} else {
+		fctx, finish := r.keep(ctx, rec.ID, epoch)
+		err := deliverReporting(fctx, partial, final, total, spaceCheck, checkSink, finish.beat)
+		if fence := finish.stop(); fence != nil {
+			return fence
+		}
+		if err != nil {
+			return err
+		}
+	}
+
+	// A confirmed model member's chosen archive record is written before the
+	// job publishes its delivery, so a stop between the two leaves the copy
+	// queued.
+	bounds = r.stampAccount(rec.ID, spec.Artifact.Digest, marks.bounds(recordSpec))
+	members, isMembers := r.Archive.(ModelMemberArchive)
+	confirmed := isMembers && member != ModelArchiveUnconfirmed && !filled && spec.Artifact.Digest != ""
+	if confirmed {
+		members.KeepModelMember(rec.ID, final, spec.Artifact.Digest, bounds, member == ModelArchivePinned)
 	}
 
 	// Transferred, not complete: the bytes are here and proven, but whoever
@@ -738,13 +756,10 @@ func (r *Runner) run(ctx context.Context, rec *job.Record, epoch int64) error {
 		marks.record(rr)
 		return setCheckpoint(rr, Checkpoint{VerifiedPrefix: total, Validators: seen})
 	})
-	if err == nil && member == ModelArchiveUnconfirmed {
-		bounds = r.stampAccount(rec.ID, spec.Artifact.Digest, marks.bounds(recordSpec))
-	}
 	if err == nil && stage != nil {
 		r.removeReusedPartial(rec.ID, prior)
 	}
-	if err == nil && member == ModelArchiveUnconfirmed && !filled && r.Archive != nil && spec.Artifact.Digest != "" {
+	if err == nil && !confirmed && !filled && r.Archive != nil && spec.Artifact.Digest != "" {
 		if bounded, ok := r.Archive.(BoundedArchive); ok {
 			bounded.KeepBounded(rec.ID, final, spec.Artifact.Digest, bounds)
 		} else {
@@ -879,6 +894,18 @@ func (r *Runner) keepProven(id string, epoch, prefix int64, seen Validators) {
 // is hashed in a second pass, here, where the choice between the two is made
 // and both answers come out the same shape.
 func (r *Runner) transfer(ctx context.Context, rec *job.Record, spec Spec, epoch int64, partial string, intent func(job.Want)) (total int64, sum string, seen Validators, ranged bool, err error) {
+	// A retry after the bytes were proven and hashed in this process reads
+	// none of them again while the partial is the file that was hashed.
+	if size := spec.Artifact.Size; size > 0 && spec.Artifact.Digest != "" {
+		if have, herr := resumable(rec, partial); herr == nil && have.VerifiedPrefix() == size {
+			if d := r.hashes.digestOf(rec.ID, partial, size); d != "" && sameDigest(d, spec.Artifact.Digest) {
+				if cp, cerr := CheckpointOf(rec); cerr == nil {
+					seen = cp.Validators
+				}
+				return size, d, seen, false, nil
+			}
+		}
+	}
 	serving, p, ranged := r.rangePlan(ctx, rec, spec)
 	if ranged {
 		var have Ranges
@@ -1602,6 +1629,33 @@ const (
 	RetryMax   = 15 * time.Minute
 )
 
+// DefaultLifetime is how long after its creation a job keeps being retried
+// when the runner sets no Lifetime.
+const DefaultLifetime = 7 * 24 * time.Hour
+
+// endRetries returns err marked terminal, with the time spent retrying in its
+// words, when the next attempt of rec would begin after the retry end: the
+// earlier of ctx's deadline and the job's creation plus its lifetime.
+// Otherwise it returns err unchanged.
+func (r *Runner) endRetries(ctx context.Context, rec *job.Record, err error) error {
+	lifetime := r.Lifetime
+	if lifetime <= 0 {
+		lifetime = DefaultLifetime
+	}
+	end := rec.CreatedAt.Time.Add(lifetime)
+	if deadline, ok := ctx.Deadline(); ok && deadline.Before(end) {
+		end = deadline
+	}
+	now := time.Now()
+	failed := *rec
+	failed.UpdatedAt = job.At(now)
+	failed.Error = err.Error()
+	if !RetryAfter(&failed).After(end) {
+		return err
+	}
+	return Terminal(fmt.Errorf("download: gave up after %s of retries: %w", now.Sub(rec.CreatedAt.Time).Round(time.Second), err))
+}
+
 // RetryAfter is the earliest a job that failed may be picked up again.
 //
 // The attempt count is the lease epoch. It rises by one every time an owner
@@ -1802,11 +1856,16 @@ var renameFile = os.Rename
 // The copy goes to a new file in the destination's folder and is renamed over
 // the destination. Opening the destination itself would write through a
 // symbolic link, junction or hard link found there, into a file outside it.
-func deliver(partial, final string) error {
-	return deliverWithSpaceCheck(partial, final, 0, nil, nil)
+func deliver(ctx context.Context, partial, final string) error {
+	return deliverReporting(ctx, partial, final, 0, nil, nil, nil)
 }
 
-func deliverWithSpaceCheck(partial, final string, total int64, check func(string, int64) error, checkSink func() (bool, error)) error {
+// deliveryCopy is copyReporting; a test slows it down.
+var deliveryCopy = copyReporting
+
+// deliverReporting is deliver with a space check, whose copy across volumes stops
+// with ctx and calls beat for every megabyte it writes.
+func deliverReporting(ctx context.Context, partial, final string, total int64, check func(string, int64) error, checkSink func() (bool, error), beat func()) error {
 	if err := prepareDeliveryFolder(final, checkSink); err != nil {
 		return err
 	}
@@ -1845,7 +1904,11 @@ func deliverWithSpaceCheck(partial, final string, total int64, check func(string
 		os.Remove(staged)
 		return err
 	}
-	if _, err := io.Copy(out, in); err != nil {
+	if _, err := deliveryCopy(ctx, out, in, total, func(int64, int64) {
+		if beat != nil {
+			beat()
+		}
+	}); err != nil {
 		out.Close()
 		os.Remove(staged)
 		return err

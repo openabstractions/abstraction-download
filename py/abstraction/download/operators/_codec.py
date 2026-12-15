@@ -146,18 +146,20 @@ REFUSAL_RULES = ["scheme", "credential", "redirect", "address", "local_network",
 
 @dataclasses.dataclass(kw_only=True)
 class DownloadRow:
-    """One unit of work holding a download operation (DL-O2). Head, group, state,
+    """One unit of work holding a download job (DL-O2). Head, group, state,
     progress, complete, cancellation_requested, label and failure are the
     JOB-Y10 unit's. Application_title is the display title of the application
     that submitted the unit, never a path, account or subject. Operations counts
-    the unit's download operations. Schedule_class is the highest class among
-    its unfinished downloads, and raised is true when the person raised it
-    (DL-O3). Paused is true when every unfinished download carries pause intent.
+    the unit's download jobs. Schedule_class is the highest class among its
+    unfinished downloads, and raised is true when the person raised it (DL-O3).
+    Paused is true when every unfinished download carries pause intent.
     Bytes_per_second sums the DL-R59 rates of its transferring downloads;
     seconds_left is its bytes left at that rate, zero when unknown. Waiting is
     the first unfinished download's word with pool:ahead:<n> in full (DL-R60),
     and reason its plain words (DL-O4). Refusal is the egress rule from
-    refusal_rules that failed the unit. A row carries no host, locator,
+    refusal_rules that failed the unit. Updated_at is when the unit last
+    changed: for a unit that ended, when it ended. Digest names the content of a
+    unit that holds one completed download. A row carries no host, locator,
     credential name, path, subject or account."""
 
     head: str = ""
@@ -178,6 +180,8 @@ class DownloadRow:
     label: str = ""
     failure: _dependency_acceptance.WorkFailure | None = None
     refusal: str = ""
+    updated_at: str = ""
+    digest: str = ""
 
 
 @dataclasses.dataclass(kw_only=True)
@@ -269,6 +273,10 @@ def _write_download_row(out, v, depth):
     if isinstance(v.refusal, str):
         _size = len(v.refusal.encode("utf-8", "surrogatepass"))
         if _size > 32: raise Refusal("bad_value", 0)
+    if isinstance(v.digest, str):
+        _size = len(v.digest.encode("utf-8", "surrogatepass"))
+        if _size > 135: raise Refusal("bad_value", 0)
+    if isinstance(v.digest, str) and not all(c in "abcdefghijklmnopqrstuvwxyz0123456789_.:-" for c in v.digest): raise Refusal("bad_value", 0)
     _closed_enum(_ImportedEnum0, v.state)
     out += b"{"
     out += b"\n"
@@ -385,6 +393,20 @@ def _write_download_row(out, v, depth):
         _esc(out, "refusal")
         out += b": "
         _esc(out, v.refusal)
+    if v.updated_at:
+        out += b","
+        out += b"\n"
+        _pad(out, depth + 1)
+        _esc(out, "updated_at")
+        out += b": "
+        _esc(out, _write_timestamp(v.updated_at))
+    if v.digest:
+        out += b","
+        out += b"\n"
+        _pad(out, depth + 1)
+        _esc(out, "digest")
+        out += b": "
+        _esc(out, v.digest)
     out += b"\n"
     _pad(out, depth)
     out += b"}"
@@ -915,6 +937,110 @@ def _read_list(r, elem):
     return out
 
 
+def _digits(s, i, n):
+    return len(s) >= i + n and all("0" <= s[i + k] <= "9" for k in range(n))
+
+
+def _date_part(s):
+    return (len(s) >= 19 and _digits(s, 0, 4) and s[4] == "-" and _digits(s, 5, 2)
+            and s[7] == "-" and _digits(s, 8, 2) and _digits(s, 11, 2) and s[13] == ":"
+            and _digits(s, 14, 2) and s[16] == ":" and _digits(s, 17, 2))
+
+
+def _lexical_timestamp(s):
+    """[DEF-G1] rfc3339-wide: what a reader accepts. Any fraction of one to nine
+    digits or none, either case of the separators, and a numeric offset."""
+    if not _date_part(s) or s[10] not in "Tt":
+        return False
+    i = 19
+    if i < len(s) and s[i] == ".":
+        i += 1
+        start = i
+        while i < len(s) and "0" <= s[i] <= "9":
+            i += 1
+        if not 1 <= i - start <= 9:
+            return False
+    if i >= len(s):
+        return False
+    if s[i] in "Zz":
+        return i + 1 == len(s)
+    if s[i] not in "+-":
+        return False
+    return len(s) == i + 6 and _digits(s, i + 1, 2) and s[i + 3] == ":" and _digits(s, i + 4, 2)
+
+
+def _micros_timestamp(s):
+    """[DEF-G2] rfc3339-micros: what a writer emits. Exactly six fractional
+    digits, upper-case separators, UTC."""
+    return len(s) == 27 and _normalized_timestamp(s) == s
+
+
+def _read_timestamp(r):
+    at = r.pos
+    s = r.string()
+    if not _wide_timestamp(s):
+        r.pos = at
+        raise r.refuse("bad_timestamp")
+    return s
+
+def _timestamp_days(y, m):
+    if m == 2:
+        return 29 if y % 4 == 0 and (y % 100 != 0 or y % 400 == 0) else 28
+    return 30 if m in (4, 6, 9, 11) else 31
+
+
+def _normalized_timestamp(s):
+    if not _lexical_timestamp(s):
+        return ""
+    y, m, d = int(s[:4]), int(s[5:7]), int(s[8:10])
+    h, minute, sec = int(s[11:13]), int(s[14:16]), int(s[17:19])
+    if not 1 <= m <= 12 or not 1 <= d <= _timestamp_days(y, m) or h > 23 or minute > 59 or sec > 59:
+        return ""
+    i, fraction = 19, ""
+    if s[i] == ".":
+        i += 1
+        start = i
+        while "0" <= s[i] <= "9":
+            i += 1
+        fraction = s[start:i]
+    total = h * 60 + minute
+    if s[i] in "+-":
+        oh, om = int(s[i+1:i+3]), int(s[i+4:i+6])
+        if oh > 23 or om > 59:
+            return ""
+        offset = oh * 60 + om
+        total += -offset if s[i] == "+" else offset
+    if total < 0:
+        total += 1440
+        d -= 1
+    elif total >= 1440:
+        total -= 1440
+        d += 1
+    if d == 0:
+        m -= 1
+        if m == 0:
+            y, m = y - 1, 12
+        d = _timestamp_days(y, m)
+    if d > _timestamp_days(y, m):
+        d, m = 1, m + 1
+        if m == 13:
+            y, m = y + 1, 1
+    if not 0 <= y <= 9999:
+        return ""
+    return "%04d-%02d-%02dT%02d:%02d:%02d.%sZ" % (y, m, d, total // 60, total % 60, sec, (fraction + "000000")[:6])
+
+
+def _wide_timestamp(s):
+    return bool(_normalized_timestamp(s))
+
+
+def _write_timestamp(s):
+    result = _normalized_timestamp(s)
+    if not result:
+        raise Refusal("bad_timestamp", 0)
+    return result
+
+
 def _read_download_row(r):
     if r.at() != _LBRACE:
         raise r.refuse("wrong_type")
@@ -1024,6 +1150,16 @@ def _read_download_row(r):
                     raise r.refuse("duplicate_field")
                 seen |= 131072
                 v.refusal = r.string()
+            elif key == "updated_at":
+                if seen & 262144:
+                    raise r.refuse("duplicate_field")
+                seen |= 262144
+                v.updated_at = _read_timestamp(r)
+            elif key == "digest":
+                if seen & 524288:
+                    raise r.refuse("duplicate_field")
+                seen |= 524288
+                v.digest = r.string()
             else:
                 raise r.refuse("unknown_field")
             r.ws()
@@ -1055,6 +1191,9 @@ def _read_download_row(r):
     if _size != 0 and (_size < 1 or _size > 256): raise r.refuse("bad_value")
     _size = len(v.refusal.encode("utf-8", "surrogatepass"))
     if _size > 32: raise r.refuse("bad_value")
+    _size = len(v.digest.encode("utf-8", "surrogatepass"))
+    if _size > 135: raise r.refuse("bad_value")
+    if not all(c in "abcdefghijklmnopqrstuvwxyz0123456789_.:-" for c in v.digest): raise r.refuse("bad_value")
     try:
         v.state = _ImportedEnum0(v.state)
     except ValueError:
@@ -1495,7 +1634,7 @@ def from_json(kind, data):
 
 # _REFUSALS is in the order two of them are chosen between.
 
-_REFUSALS = ["malformed", "bad_string", "number_spelling", "wrong_type", "depth_exceeded", "duplicate_key", "duplicate_field", "unknown_field", "missing_field", "bad_enum", "bad_value", "trailing_bytes"]
+_REFUSALS = ["malformed", "bad_string", "number_spelling", "wrong_type", "depth_exceeded", "duplicate_key", "bad_timestamp", "duplicate_field", "unknown_field", "missing_field", "bad_enum", "bad_value", "trailing_bytes"]
 
 
 def _refusal_rank(word):
@@ -1804,7 +1943,7 @@ def serve_endpoint(frame, program, version, *services, closed=None):
     return _service_reply(request, "", DispatchError("unknown_service"))
 
 _SERVICE_RECORDS = {
-    "DownloadRow": (DownloadRow, [("head", "string", "never"), ("group", "bool", "never"), ("application_title", "string", "never"), ("state", "enum", "never"), ("progress", "OAImported1", "never"), ("operations", "i64", "never"), ("complete", "bool", "never"), ("schedule_class", "string", "never"), ("raised", "bool", "never"), ("paused", "bool", "never"), ("cancellation_requested", "bool", "never"), ("bytes_per_second", "i64", "zero"), ("seconds_left", "i64", "zero"), ("waiting", "string", "zero"), ("reason", "string", "zero"), ("label", "string", "absent"), ("failure", "OAImported2", "absent"), ("refusal", "string", "zero"), ]),
+    "DownloadRow": (DownloadRow, [("head", "string", "never"), ("group", "bool", "never"), ("application_title", "string", "never"), ("state", "enum", "never"), ("progress", "OAImported1", "never"), ("operations", "i64", "never"), ("complete", "bool", "never"), ("schedule_class", "string", "never"), ("raised", "bool", "never"), ("paused", "bool", "never"), ("cancellation_requested", "bool", "never"), ("bytes_per_second", "i64", "zero"), ("seconds_left", "i64", "zero"), ("waiting", "string", "zero"), ("reason", "string", "zero"), ("label", "string", "absent"), ("failure", "OAImported2", "absent"), ("refusal", "string", "zero"), ("updated_at", "string", "zero"), ("digest", "string", "zero"), ]),
     "DownloadPage": (DownloadPage, [("outcome", "enum", "never"), ("rows", "list<DownloadRow>", "never"), ("next", "string", "never"), ("complete", "bool", "never"), ]),
     "OADownloadOperatorListDownloadsArguments": (_DownloadOperatorListDownloadsArguments, [("cursor", "string", "never"), ("limit", "i64", "never"), ]),
     "OADownloadOperatorRaiseOperationArguments": (_DownloadOperatorRaiseOperationArguments, [("operation_id", "string", "never"), ]),
@@ -1829,7 +1968,7 @@ class DownloadOperator:
         and to this listing, and never continues another listing nor theirs it.
         Each call reads at most 256 records, counting every node of every unit
         it scans, skipped units included; a page ends at a unit boundary. Each
-        call is decided by the rule abstraction.download/operator.read on
+        call is gated by abstraction.download/operator.read on resource
         abstraction.download/operator@1 before any record is read (DL-O2). An
         earlier runtime serves no abstraction.download/operator@1: resolution
         finds no provider, or its endpoint answers unknown_service."""
@@ -1837,11 +1976,12 @@ class DownloadOperator:
 
     def raise_operation(self, operation_id: str) -> _dependency_acceptance.OperatorIntent:
         """Raise every unfinished download in the unit holding this id to
-        interactive, outside its app's four (DL-R52), as the Panel's Download
-        now does. The id follows CancelOperation's rules, and the raise reaches
-        what PauseOperation reaches. It leaves intent unchanged and cannot be
-        lowered. Unsupported: the unit holds no unfinished download. Each call
-        is decided by the rule abstraction.download/schedule.raise on
+        interactive, outside its application's limit of four interactive jobs
+        (DL-R52), as the Panel's Download now does. The id follows
+        CancelOperation's rules, and the raise reaches what PauseOperation
+        reaches. It leaves intent unchanged and cannot be lowered. Unsupported:
+        the unit holds no unfinished download. Each call is gated by
+        abstraction.download/schedule.raise on resource
         abstraction.download/operator@1 before any record is read (DL-O3). An
         earlier runtime serves no abstraction.download/operator@1: resolution
         finds no provider, or its endpoint answers unknown_service."""
@@ -2046,7 +2186,7 @@ def _check_oa_imported4(v, depth, limit):
 _NAMED_IMPORTED["OAImported4"] = (_Imported4, _check_oa_imported4)
 
 _NAMED_RECORDS = {
-    "DownloadRow": (DownloadRow, [("head", "string", "never"), ("group", "bool", "never"), ("application_title", "string", "never"), ("state", "enum", "never"), ("progress", "OAImported1", "never"), ("operations", "i64", "never"), ("complete", "bool", "never"), ("schedule_class", "string", "never"), ("raised", "bool", "never"), ("paused", "bool", "never"), ("cancellation_requested", "bool", "never"), ("bytes_per_second", "i64", "zero"), ("seconds_left", "i64", "zero"), ("waiting", "string", "zero"), ("reason", "string", "zero"), ("label", "string", "absent"), ("failure", "OAImported2", "absent"), ("refusal", "string", "zero"), ]),
+    "DownloadRow": (DownloadRow, [("head", "string", "never"), ("group", "bool", "never"), ("application_title", "string", "never"), ("state", "enum", "never"), ("progress", "OAImported1", "never"), ("operations", "i64", "never"), ("complete", "bool", "never"), ("schedule_class", "string", "never"), ("raised", "bool", "never"), ("paused", "bool", "never"), ("cancellation_requested", "bool", "never"), ("bytes_per_second", "i64", "zero"), ("seconds_left", "i64", "zero"), ("waiting", "string", "zero"), ("reason", "string", "zero"), ("label", "string", "absent"), ("failure", "OAImported2", "absent"), ("refusal", "string", "zero"), ("updated_at", "string", "zero"), ("digest", "string", "zero"), ]),
     "DownloadPage": (DownloadPage, [("outcome", "enum", "never"), ("rows", "list<DownloadRow>", "never"), ("next", "string", "never"), ("complete", "bool", "never"), ]),
 }
 

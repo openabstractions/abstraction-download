@@ -333,6 +333,14 @@ type permanent struct{ error }
 
 func forever(text string) error { return permanent{errors.New(text)} }
 
+// spaceWait is the disk floor's refusal for a download that already holds
+// bytes: the job keeps them and tries again once the disk has room. It reads
+// as ErrDiskFloor and is never permanent.
+type spaceWait struct{ text string }
+
+func (w spaceWait) Error() string        { return w.text }
+func (w spaceWait) Is(target error) bool { return target == ErrDiskFloor }
+
 // Unwrap keeps the classified error's own identity reachable.
 func (p permanent) Unwrap() error { return p.error }
 

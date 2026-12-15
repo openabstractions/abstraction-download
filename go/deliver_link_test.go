@@ -40,7 +40,7 @@ func TestDeliveryAcrossVolumesDoesNotWriteThroughALink(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			if err := deliver(partial, final); err != nil {
+			if err := deliver(t.Context(), partial, final); err != nil {
 				t.Fatalf("deliver: %v", err)
 			}
 			if b, err := os.ReadFile(outside); err != nil || string(b) != "not yours" {

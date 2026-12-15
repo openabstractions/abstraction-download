@@ -2,7 +2,7 @@ name: build
 
 on:
   push:
-    branches: [main, 'release/**']
+    branches: [main, release_candidate, 'release/**']
   pull_request:
   workflow_dispatch:
 
@@ -61,7 +61,12 @@ jobs:
           go version
           go env CGO_ENABLED GOTOOLCHAIN GOFLAGS
 
-      # No go.work here on purpose. The requires resolve from the module proxy
+      # A release_candidate ref builds with its siblings at the same branch
+      # (scripts/nightly_workspace.py); every other ref is unchanged.
+      - name: nightly sibling workspace
+        run: python3 tools/nightly_workspace.py --github "${{ matrix.module }}"
+
+      # Off a nightly branch there is no go.work. The requires resolve from the module proxy
       # at the versions this repository pins, which is the only route a
       # stranger has. If a pin is older than the API these sources call, or if
       # go.sum is missing an entry the workspace used to supply, this step is
@@ -99,9 +104,18 @@ jobs:
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
 
-      # The C++ package is the generated request vocabulary alone: header-only,
-      # standard library only, no sibling repository. The outside consumer in
-      # cpp/test/request-package finds it from the installed prefix.
+      # The download operators compile over abstraction-job's acceptance
+      # records. This checks abstraction-job out beside this repository at the
+      # release go/go.mod requires, where cpp/CMakeLists.txt looks for it.
+      - name: sibling abstraction-job
+        run: |
+          version=$(sed -n 's|^[[:space:]]*github.com/openabstractions/abstraction-job/go \(v[^[:space:]]*\).*|\1|p' go/go.mod | head -1)
+          test -n "$version"
+          git clone -q --depth 1 --branch "go/$version" https://github.com/openabstractions/abstraction-job ../abstraction-job
+
+      # The request package is the generated request vocabulary: header-only,
+      # standard library only. The outside consumer in cpp/test/request-package
+      # finds it from the installed prefix.
       - name: install the request package and build its outside consumer
         run: |
           cmake --version

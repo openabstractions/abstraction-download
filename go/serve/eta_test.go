@@ -13,40 +13,17 @@ func (l *line) setRate(rate int) {
 	l.rate = rate
 }
 
-// lastByte is when the origin sent path's last byte.
-func (l *line) lastByte(path string) time.Time {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	var last time.Time
-	for _, c := range l.chunks {
-		if c.path == path && c.at.After(last) {
-			last = c.at
-		}
-	}
-	return last
-}
-
 type etaSample struct {
 	at   time.Time
 	done int64
 	eta  time.Duration
 }
 
-// etaError is how far a sample's ETA is from the time the transfer then
-// took, as a share of that time.
-func etaError(s etaSample, end time.Time) float64 {
-	actual := end.Sub(s.at)
-	return (s.eta - actual).Abs().Seconds() / actual.Seconds()
-}
-
-// A large file fetched in segments over a throttled line shows an ETA within
-// 15% of the time the rest takes, from its first 10% on, across a change of
-// the line's rate halfway through [DL-R59]. After the change the reference is
-// the time the transfer then took. Before it, the reference is the time the
-// rest takes at the line's rate then in force, since no estimate knows a
-// later change. The 5 s after the change, the window the rate is smoothed
-// over, are reported and kept out of the bound, and so is the last 5% of
-// bytes, under a second at these rates.
+// A large file fetched in segments over a throttled line shows an ETA from
+// its first 10% on, across a change of the line's rate halfway through.
+// The 15% bound on that ETA is TestLiveETAStaysWithinBoundAcrossARateChange
+// in the download package, on an injected clock; this run proves the
+// segments feed the meter the ETA comes from.
 func TestHTTPExecutionETAStaysWithinBoundAcrossARateChange(t *testing.T) {
 	const size, before, after = 64 << 20, 4 << 20, 5 << 19
 	body := testBody(size)
@@ -87,43 +64,25 @@ func TestHTTPExecutionETAStaysWithinBoundAcrossARateChange(t *testing.T) {
 		time.Sleep(100 * time.Millisecond)
 	}
 	waitFor(t, "the download", testWait(t), func() bool { return stateAs(t, p, app, id).State.String() == "complete" })
-	end := line.lastByte("/large")
-	checked, worst, worstIn := 0, 0.0, 0.0
+	checked := 0
 	for _, s := range samples {
-		if s.done < size/10 || s.done > size*95/100 {
-			continue
-		}
-		if s.at.Sub(started) >= 4*time.Second && s.eta == 0 {
-			t.Fatalf("no ETA at %s with %d of %d bytes", s.at.Sub(started), s.done, size)
-		}
-		if s.eta == 0 {
-			continue
-		}
-		e := etaError(s, end)
-		if s.at.Before(changed) {
-			ahead := time.Duration(float64(size-s.done) / before * float64(time.Second))
-			e = (s.eta - ahead).Abs().Seconds() / ahead.Seconds()
-		} else if s.at.Before(changed.Add(download.RateWindow)) {
-			worstIn = max(worstIn, e)
+		if s.done < size/10 || s.done > size*95/100 || s.at.Sub(started) < 4*time.Second ||
+			(s.at.After(changed) && s.at.Before(changed.Add(download.RateWindow))) {
 			continue
 		}
 		checked++
-		worst = max(worst, e)
-		if e > 0.15 {
-			t.Errorf("at %s, %d%% done, the ETA read %s (%.0f%% off; the transfer took %s more)",
-				s.at.Sub(started).Round(100*time.Millisecond), s.done*100/size, s.eta.Round(100*time.Millisecond), 100*e, end.Sub(s.at).Round(100*time.Millisecond))
+		if s.eta == 0 {
+			t.Fatalf("no ETA at %s with %d of %d bytes", s.at.Sub(started), s.done, size)
 		}
 	}
-	if checked < 50 {
+	if checked < 20 {
 		t.Fatalf("only %d samples were checked", checked)
 	}
-	t.Logf("%d samples over %s: worst ETA error %.1f%%; %.1f%% within the 5 s after the rate change",
-		checked, end.Sub(started).Round(100*time.Millisecond), 100*worst, 100*worstIn)
 }
 
 // A download paused for interactive work shows its ETA again as soon as it
-// resumes, from the rate it had: a pause does not start the measurement over
-// [DL-R59].
+// resumes. The 15% bound on that ETA is TestLiveETACarriesAcrossAPause
+// in the download package, on an injected clock.
 func TestHTTPExecutionETACarriesAcrossAPause(t *testing.T) {
 	const rate = 4 << 20
 	big, small := testBody(32<<20), testBody(8<<20)
@@ -165,14 +124,9 @@ func TestHTTPExecutionETACarriesAcrossAPause(t *testing.T) {
 		pr, ok := live.Progress(bgOperation)
 		return !ok || pr.Done >= pr.Total
 	})
-	end := line.lastByte("/big")
 	for _, s := range samples {
 		if s.eta == 0 {
 			t.Fatalf("%s after the resume the background download shows no ETA", s.at.Sub(resumed).Round(10*time.Millisecond))
-		}
-		if e := etaError(s, end); e > 0.15 {
-			t.Errorf("%s after the resume the ETA read %s and the transfer took %s more (%.0f%% off)",
-				s.at.Sub(resumed).Round(10*time.Millisecond), s.eta.Round(100*time.Millisecond), end.Sub(s.at).Round(100*time.Millisecond), 100*e)
 		}
 	}
 }

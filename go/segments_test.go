@@ -28,6 +28,9 @@ type throttledRanges struct {
 	open    atomic.Int32
 	peak    atomic.Int32
 	sent    atomic.Int64
+	// firstAsked and firstServed are the length the request from byte 0
+	// asked for and the bytes it was handed.
+	firstAsked, firstServed atomic.Int64
 }
 
 func (s *throttledRanges) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -62,11 +65,19 @@ func (s *throttledRanges) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	rate := s.rateFor(from)
 	began := time.Now()
 	var sent int64
+	if from == 0 {
+		s.firstAsked.Store(end - from)
+	}
 	for at := from; at < end; {
 		n := min(end-at, 64<<10)
 		// A token bucket per request: the bytes sent so far may not run ahead
 		// of the rate since the request began.
 		time.Sleep(time.Until(began.Add(time.Duration(sent+n) * time.Second / time.Duration(rate))))
+		if from == 0 {
+			// Counted before the write, so the count is never behind what
+			// the client can have received.
+			s.firstServed.Add(n)
+		}
 		if _, err := w.Write(s.body[at : at+n]); err != nil {
 			return
 		}
@@ -151,19 +162,20 @@ func TestFreeConnectionsSplitTheSlowestRange(t *testing.T) {
 	server := httptest.NewServer(srv)
 	defer server.Close()
 	r, store, id := segmentJob(t, body, digest, server.URL+"/blob.bin")
-	began := time.Now()
-	if err := r.Run(context.Background(), id); err != nil {
+	if err := r.Run(t.Context(), id); err != nil {
 		t.Fatalf("run: %v", err)
 	}
-	took := time.Since(began)
 	if deliveredDigest(t, store, id) != digest {
 		t.Fatal("the delivered file is not the artifact")
 	}
-	alone := time.Duration(minRangeSize) * time.Second / slow
-	if took > alone/3 {
-		t.Fatalf("took %s; the slow range alone takes %s", took, alone)
+	// The download ends once every byte is in. The slow range's own request
+	// served only part of what it asked for: a freed connection fetched the
+	// rest.
+	asked, served := srv.firstAsked.Load(), srv.firstServed.Load()
+	if asked == 0 || served >= asked {
+		t.Fatalf("the slow range was handed %d of its %d bytes itself; no free connection split it", served, asked)
 	}
-	t.Logf("split transfer took %s; the slow range alone takes %s", took, alone)
+	t.Logf("the slow range was handed %d of its %d bytes; free connections fetched the rest", served, asked)
 }
 
 // The segment count grows while the rate rises and stops at the per-host cap

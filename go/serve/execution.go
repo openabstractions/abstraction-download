@@ -467,6 +467,7 @@ func serveExecutionArchived(ctx context.Context, store job.Store, onError func(e
 	}
 	configureRunner(runner)
 	defer runner.Close()
+	go runner.RecoverModelKeeps(ctx)
 	// A cost change is a reason to sweep: work waiting for an unmetered path
 	// is adopted on the notice that ends the wait [DL-N4].
 	costChanged := make(chan struct{}, 1)

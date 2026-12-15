@@ -82,6 +82,10 @@ func (HTTPExecution) OperationFailure(record *job.Record) *api.WorkFailure {
 					message = "download attempt failed: " + failure.Error[i+j:]
 				}
 			}
+			// A lost lease or a stall reads as a plain line.
+			if plain := download.PlainFailure(failure.Error); plain != "" {
+				message = plain
+			}
 			// A download the disk has no room for says so with its sizes [DL-R45].
 			if i := strings.Index(failure.Error, download.ErrDiskFloor.Error()); i >= 0 {
 				message = failure.Error[i+len("download: "):]
