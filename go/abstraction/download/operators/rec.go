@@ -37,6 +37,18 @@ func escByte(out []byte, c byte) []byte {
 	return append(out, c)
 }
 
+// reserve makes room for n more bytes, at least doubling: append grows a
+// large buffer by a quarter, and a frame of long strings would otherwise
+// leave about four times its size behind.
+func reserve(out []byte, n int) []byte {
+	if cap(out)-len(out) >= n {
+		return out
+	}
+	grown := make([]byte, len(out), 2*cap(out)+n)
+	copy(grown, out)
+	return grown
+}
+
 func num(out []byte, n int64) []byte {
 	if n == 0 {
 		return append(out, '0')
@@ -143,7 +155,7 @@ func rawmap(out []byte, m map[string]Raw, depth int) []byte {
 }
 
 func esc(out []byte, s string) []byte {
-	out = append(out, '"')
+	out = append(reserve(out, len(s)+2), '"')
 	for i := 0; i < len(s); i++ {
 		out = escByte(out, s[i])
 	}
@@ -2076,6 +2088,10 @@ type reader struct {
 	depth   int
 	limit   int
 	ceiling int
+	// proven is the max_encoded a check proved for the value that ends
+	// before provenEnd; a nested value with a limit at least as large is
+	// no larger and is not scanned again.
+	proven, provenEnd int
 }
 
 func (r *reader) depthLimit() int {
@@ -2117,33 +2133,65 @@ func (r *reader) enter() error {
 	return nil
 }
 
+// str reads a string in one copy: a string without escapes is its own
+// spelling, and one with escapes decodes into a buffer of its spelled length,
+// which no decoding exceeds.
 func (r *reader) str() (string, error) {
 	if r.at() != '"' {
 		return "", r.refuse("wrong_type")
 	}
 	r.pos++
-	var out []byte
+	start := r.pos
+	escaped, err := r.scanString()
+	if err != nil {
+		return "", err
+	}
+	end := r.pos
+	if !escaped {
+		return string(r.buf[start : end-1]), nil
+	}
+	out := make([]byte, 0, end-1-start)
+	for r.pos = start; r.pos < end-1; {
+		if r.buf[r.pos] != '\\' {
+			out = append(out, r.buf[r.pos])
+			r.pos++
+			continue
+		}
+		if out, err = r.escape(out); err != nil {
+			return "", err
+		}
+	}
+	r.pos = end
+	return string(out), nil
+}
+
+// scanString checks a string's spelling after its opening quote and moves
+// past its closing quote, allocating nothing. Escapes decode to valid UTF-8
+// and are ASCII as spelled, so the spelled bytes are valid UTF-8 exactly when
+// the decoded ones are.
+func (r *reader) scanString() (escaped bool, err error) {
+	start := r.pos
 	for {
 		if r.pos >= len(r.buf) {
-			return "", r.refuse("malformed")
+			return false, r.refuse("malformed")
 		}
 		c := r.buf[r.pos]
 		switch {
 		case c == '"':
 			r.pos++
-			if !validUTF8(out) {
-				return "", r.refuse("bad_string")
+			if !validUTF8(r.buf[start : r.pos-1]) {
+				return false, r.refuse("bad_string")
 			}
-			return string(out), nil
+			return escaped, nil
 		case c < 0x20:
-			return "", r.refuse("bad_string")
+			return false, r.refuse("bad_string")
 		case c == '\\':
-			var err error
-			if out, err = r.escape(out); err != nil {
-				return "", err
+			escaped = true
+			var scratch [4]byte
+			if _, err := r.escape(scratch[:0]); err != nil {
+				return false, err
 			}
 		default:
-			out = append(out, c)
 			r.pos++
 		}
 	}
@@ -2449,7 +2497,11 @@ func (r *reader) skipValue() error {
 // re-emits. A number is walked, never converted, so a value no host type holds
 // survives the reader that carried it.
 func (r *reader) skipString() error {
-	_, err := r.str()
+	if r.at() != '"' {
+		return r.refuse("wrong_type")
+	}
+	r.pos++
+	_, err := r.scanString()
 	return err
 }
 
@@ -2839,6 +2891,9 @@ func (c *compactEncodedCounter) check(out []byte, limit int) {
 }
 
 func (r *reader) checkEncodedSize(limit int) error {
+	if r.proven > 0 && limit >= r.proven && r.pos < r.provenEnd {
+		return nil
+	}
 	depth, quoted, escaped, count := r.depth, false, false, 0
 	for i := r.pos; i < len(r.buf); i++ {
 		if i-r.pos >= 1048576 {
@@ -2872,6 +2927,7 @@ func (r *reader) checkEncodedSize(limit int) error {
 			case '}', ']':
 				depth--
 				if depth <= r.depth {
+					r.proven, r.provenEnd = limit, i
 					return nil
 				}
 			}

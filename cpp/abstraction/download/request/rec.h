@@ -364,6 +364,8 @@ struct Reader {
     int depth = 0;
     int limit = 0;
     int ceiling = 0;
+    // The max_encoded a check proved for the value ending before proven_end.
+    mutable std::size_t proven = 0, proven_end = 0;
     int depth_limit() const {int own=ceiling>0?ceiling:kDepthLimit;return limit>0&&limit<own?limit:own;}
 
     [[noreturn]] void refuse(const char* word) const { throw Refusal(word, pos); }

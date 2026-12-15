@@ -6,11 +6,28 @@ const HEX = "0123456789abcdef";
 const ENC = new TextEncoder();
 const SHORT = { 0x22: '\\"', 0x5c: "\\\\", 0x08: "\\b", 0x0c: "\\f", 0x0a: "\\n", 0x0d: "\\r", 0x09: "\\t" };
 
+// Out writes into one growing byte buffer; b is a view of the bytes written.
 class Out {
-  constructor() { this.b = []; }
-  byte(c) { this.b.push(c); }
-  ascii(s) { for (let i = 0; i < s.length; i++) this.b.push(s.charCodeAt(i)); }
-  bytes() { return Uint8Array.from(this.b); }
+  constructor() { this.buf = new Uint8Array(256); this.n = 0; }
+  get b() { return this.buf.subarray(0, this.n); }
+  room(k) {
+    if (this.n + k <= this.buf.length) return;
+    let size = this.buf.length * 2;
+    while (size < this.n + k) size *= 2;
+    const grown = new Uint8Array(size);
+    grown.set(this.buf.subarray(0, this.n));
+    this.buf = grown;
+  }
+  byte(c) { this.room(1); this.buf[this.n++] = c; }
+  ascii(s) { this.room(s.length); for (let i = 0; i < s.length; i++) this.buf[this.n++] = s.charCodeAt(i); }
+  // utf8 writes s as UTF-8 and returns the offset where it starts.
+  utf8(s) {
+    this.room(s.length * 3);
+    const at = this.n;
+    this.n += ENC.encodeInto(s, this.buf.subarray(at)).written;
+    return at;
+  }
+  bytes() { return this.buf.slice(0, this.n); }
 }
 
 function escByte(out, c) {
@@ -79,7 +96,14 @@ function rawmap(out, m, depth) {
 
 function esc(out, s) {
   out.byte(0x22);
-  for (const c of ENC.encode(s)) escByte(out, c);
+  const at = out.utf8(s), end = out.n;
+  let i = at;
+  while (i < end) { const c = out.buf[i]; if (c < 0x20 || c === 0x22 || c === 0x5c) break; i++; }
+  if (i < end) {
+    const rest = out.buf.slice(i, end);
+    out.n = i;
+    for (const c of rest) escByte(out, c);
+  }
   out.byte(0x22);
 }
 
@@ -634,6 +658,8 @@ export function encode(v) {
 
 // A BOM inside a JSON string is data, not a stream signature.
 const DEC = new TextDecoder("utf-8", {ignoreBOM: true});
+// STRICT refuses every byte sequence that is not well-formed UTF-8.
+const STRICT = new TextDecoder("utf-8", {ignoreBOM: true, fatal: true});
 const DEPTH_LIMIT = 64;
 const I64_DIGITS = 19;
 const UNESCAPE = { 0x22: 0x22, 0x5c: 0x5c, 0x2f: 0x2f, 0x62: 0x08, 0x66: 0x0c, 0x6e: 0x0a, 0x72: 0x0d, 0x74: 0x09 };
@@ -678,7 +704,7 @@ function validUtf8(b) {
 }
 
 class Reader {
-  constructor(buf) { this.buf = buf; this.pos = 0; this.depth = 0; this.limit = DEPTH_LIMIT; }
+  constructor(buf) { this.buf = buf; this.pos = 0; this.depth = 0; this.limit = DEPTH_LIMIT; this.proven = 0; this.provenEnd = 0; }
 
   refuse(word) { return new Refusal(word, this.pos); }
 
@@ -696,7 +722,22 @@ class Reader {
   string() {
     if (this.at() !== 0x22) throw this.refuse("wrong_type");
     this.pos++;
-    const out = [];
+    // A run without escapes or control bytes decodes in place.
+    const start = this.pos;
+    let end = start;
+    while (end < this.buf.length) {
+      const c = this.buf[end];
+      if (c === 0x22 || c === 0x5c || c < 0x20) break;
+      end++;
+    }
+    if (end < this.buf.length && this.buf[end] === 0x22) {
+      let text;
+      try { text = STRICT.decode(this.buf.subarray(start, end)); } catch { this.pos = end + 1; throw this.refuse("bad_string"); }
+      this.pos = end + 1;
+      return text;
+    }
+    const out = Array.from(this.buf.subarray(start, end));
+    this.pos = end;
     for (;;) {
       if (this.pos >= this.buf.length) throw this.refuse("malformed");
       const c = this.buf[this.pos];
@@ -1882,7 +1923,9 @@ function _serviceCheck(kind, value, depth = 0) {
   let valid = false;
   if (kind === "string") {
     valid = typeof value === "string";
-    if (valid) for (const ch of value) {
+    if (valid && typeof value.isWellFormed === "function") {
+      if (!value.isWellFormed()) throw new Refusal("bad_string", 0);
+    } else if (valid) for (const ch of value) {
       const cp = ch.codePointAt(0);
       if (cp >= 0xd800 && cp <= 0xdfff) throw new Refusal("bad_string", 0);
     }
@@ -1939,14 +1982,16 @@ function _serviceRequest(service, method, argumentsBytes, timeoutMs) {
   },0);
 }
 
-function _serviceExchange(transport, frame, service, method, argumentsBytes) {
+// The frame is encoded once. Its arguments were checked before encoding;
+// the receiver decodes them.
+function _serviceExchange(transport, service, method, argumentsBytes) {
+  const frame = _serviceRequest(service, method, argumentsBytes);
   const timedExchange = transport.exchangeFrameTimed;
   if (typeof timedExchange !== "function") return transport.exchangeFrame(frame);
   const timed = _serviceRequest(service, method, argumentsBytes, 0n);
-  const decoded = _serviceDecode(readOAServiceFrame, timed, 0);
   // The generated depth-zero writer ends its last member with 0, LF, and }.
   const at = timed.length - 3;
-  if (decoded.timeoutMs !== 0n || timed[at] !== 0x30 || timed[at+1] !== 0x0a || timed[at+2] !== 0x7d) {
+  if (timed[at] !== 0x30 || timed[at+1] !== 0x0a || timed[at+2] !== 0x7d) {
     throw new Refusal("malformed", Math.max(0,at));
   }
   return timedExchange.call(transport, frame, timed.subarray(0,at), timed.subarray(at+1));
@@ -1973,9 +2018,7 @@ export class DownloadOperatorClient {
     _args.limit = limit;
     _serviceCheck("OADownloadOperatorListDownloadsArguments", _args);
     const _payload = _serviceEncode(writeOADownloadOperatorListDownloadsArguments, _args, 1);
-    _serviceDecode(readOADownloadOperatorListDownloadsArguments, _payload, 1);
-    const _request = _serviceRequest("abstraction.download/operator@1", "ListDownloads", _payload);
-    const _frame = await _serviceExchange(this._transport, _request, "abstraction.download/operator@1", "ListDownloads", _payload);
+    const _frame = await _serviceExchange(this._transport, "abstraction.download/operator@1", "ListDownloads", _payload);
     const _reply = _serviceResponse(_frame, "abstraction.download/operator@1", "ListDownloads");
     const _result = _serviceDecode(readOADownloadOperatorListDownloadsResult, _reply, 1);
     return _result.value;
@@ -1986,9 +2029,7 @@ export class DownloadOperatorClient {
     _args.operationId = operationId;
     _serviceCheck("OADownloadOperatorRaiseOperationArguments", _args);
     const _payload = _serviceEncode(writeOADownloadOperatorRaiseOperationArguments, _args, 1);
-    _serviceDecode(readOADownloadOperatorRaiseOperationArguments, _payload, 1);
-    const _request = _serviceRequest("abstraction.download/operator@1", "RaiseOperation", _payload);
-    const _frame = await _serviceExchange(this._transport, _request, "abstraction.download/operator@1", "RaiseOperation", _payload);
+    const _frame = await _serviceExchange(this._transport, "abstraction.download/operator@1", "RaiseOperation", _payload);
     const _reply = _serviceResponse(_frame, "abstraction.download/operator@1", "RaiseOperation");
     const _result = _serviceDecode(readOADownloadOperatorRaiseOperationResult, _reply, 1);
     return _result.value;
@@ -1999,9 +2040,7 @@ export class DownloadOperatorClient {
     _args.operationId = operationId;
     _serviceCheck("OADownloadOperatorRestartOperationArguments", _args);
     const _payload = _serviceEncode(writeOADownloadOperatorRestartOperationArguments, _args, 1);
-    _serviceDecode(readOADownloadOperatorRestartOperationArguments, _payload, 1);
-    const _request = _serviceRequest("abstraction.download/operator@1", "RestartOperation", _payload);
-    const _frame = await _serviceExchange(this._transport, _request, "abstraction.download/operator@1", "RestartOperation", _payload);
+    const _frame = await _serviceExchange(this._transport, "abstraction.download/operator@1", "RestartOperation", _payload);
     const _reply = _serviceResponse(_frame, "abstraction.download/operator@1", "RestartOperation");
     const _result = _serviceDecode(readOADownloadOperatorRestartOperationResult, _reply, 1);
     return _result.value;
@@ -2012,9 +2051,7 @@ export class DownloadOperatorClient {
     _args.operationId = operationId;
     _serviceCheck("OADownloadOperatorDeletePartialArguments", _args);
     const _payload = _serviceEncode(writeOADownloadOperatorDeletePartialArguments, _args, 1);
-    _serviceDecode(readOADownloadOperatorDeletePartialArguments, _payload, 1);
-    const _request = _serviceRequest("abstraction.download/operator@1", "DeletePartial", _payload);
-    const _frame = await _serviceExchange(this._transport, _request, "abstraction.download/operator@1", "DeletePartial", _payload);
+    const _frame = await _serviceExchange(this._transport, "abstraction.download/operator@1", "DeletePartial", _payload);
     const _reply = _serviceResponse(_frame, "abstraction.download/operator@1", "DeletePartial");
     const _result = _serviceDecode(readOADownloadOperatorDeletePartialResult, _reply, 1);
     return _result.value;
@@ -2145,7 +2182,9 @@ function _namedCheck(kind, value, depth = 0, limit = DEPTH_LIMIT) {
   let valid = false;
   if (kind === "string") {
     valid = typeof value === "string";
-    if (valid) for (const ch of value) {
+    if (valid && typeof value.isWellFormed === "function") {
+      if (!value.isWellFormed()) throw new Refusal("bad_string", 0);
+    } else if (valid) for (const ch of value) {
       const cp = ch.codePointAt(0);
       if (cp >= 0xd800 && cp <= 0xdfff) throw new Refusal("bad_string", 0);
     }
@@ -2210,9 +2249,7 @@ export function encodeDownloadRowAt(v, depth) {
   checkDownloadRow(v, depth, DEPTH_LIMIT);
   const out = new Out();
   writeDownloadRow(out, v, depth);
-  const bytes = out.bytes();
-  decodeDownloadRowAt(bytes, depth, DEPTH_LIMIT);
-  return bytes;
+  return out.bytes();
 }
 
 export function encodeDownloadRow(v) {
@@ -2247,9 +2284,7 @@ export function encodeDownloadPageAt(v, depth) {
   checkDownloadPage(v, depth, DEPTH_LIMIT);
   const out = new Out();
   writeDownloadPage(out, v, depth);
-  const bytes = out.bytes();
-  decodeDownloadPageAt(bytes, depth, DEPTH_LIMIT);
-  return bytes;
+  return out.bytes();
 }
 
 export function encodeDownloadPage(v) {
@@ -2284,9 +2319,7 @@ export function encodeRestartResultAt(v, depth) {
   checkRestartResult(v, depth, DEPTH_LIMIT);
   const out = new Out();
   writeRestartResult(out, v, depth);
-  const bytes = out.bytes();
-  decodeRestartResultAt(bytes, depth, DEPTH_LIMIT);
-  return bytes;
+  return out.bytes();
 }
 
 export function encodeRestartResult(v) {
@@ -2321,9 +2354,7 @@ export function encodeDeletePartialResultAt(v, depth) {
   checkDeletePartialResult(v, depth, DEPTH_LIMIT);
   const out = new Out();
   writeDeletePartialResult(out, v, depth);
-  const bytes = out.bytes();
-  decodeDeletePartialResultAt(bytes, depth, DEPTH_LIMIT);
-  return bytes;
+  return out.bytes();
 }
 
 export function encodeDeletePartialResult(v) {

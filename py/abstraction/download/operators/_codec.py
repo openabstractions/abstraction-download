@@ -863,13 +863,15 @@ class Refusal(ValueError):
 
 
 class _Reader:
-    __slots__ = ("buf", "pos", "depth", "limit")
+    __slots__ = ("buf", "pos", "depth", "proven", "proven_end", "limit")
 
     def __init__(self, buf):
         self.buf = buf
         self.pos = 0
         self.depth = 0
         self.limit = _DEPTH_LIMIT
+        self.proven = 0
+        self.proven_end = 0
 
     def refuse(self, word):
         return Refusal(word, self.pos)
@@ -2886,7 +2888,6 @@ def _encode_download_row_at(v, depth):
     _check_download_row(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_download_row(out, v, depth)
-    _decode_download_row_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -2921,7 +2922,6 @@ def _encode_download_page_at(v, depth):
     _check_download_page(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_download_page(out, v, depth)
-    _decode_download_page_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -2956,7 +2956,6 @@ def _encode_restart_result_at(v, depth):
     _check_restart_result(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_restart_result(out, v, depth)
-    _decode_restart_result_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -2991,7 +2990,6 @@ def _encode_delete_partial_result_at(v, depth):
     _check_delete_partial_result(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_delete_partial_result(out, v, depth)
-    _decode_delete_partial_result_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 

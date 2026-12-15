@@ -161,6 +161,17 @@ const maxAdmissionReason = 1024
 // PendingQuestions method, in order and once each. The grant words come first
 // and stay whole; naming stops at the acceptance reason bound.
 func namePendingQuestions(reason string, err error) string {
+	var causes interface{ RefusalCauses() []string }
+	if errors.As(err, &causes) {
+		// A word naming why no question was raised follows the grant words,
+		// such as application:turned_off.
+		for _, word := range causes.RefusalCauses() {
+			if word == "" || strings.ContainsAny(word, " \t\r\n") || strings.Contains(" "+reason+" ", " "+word+" ") || len(reason)+len(word)+1 > maxAdmissionReason {
+				continue
+			}
+			reason += " " + word
+		}
+	}
 	var carrier interface{ PendingQuestions() []string }
 	if !errors.As(err, &carrier) {
 		return reason

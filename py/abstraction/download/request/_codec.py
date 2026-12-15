@@ -321,13 +321,15 @@ class Refusal(ValueError):
 
 
 class _Reader:
-    __slots__ = ("buf", "pos", "depth", "limit")
+    __slots__ = ("buf", "pos", "depth", "proven", "proven_end", "limit")
 
     def __init__(self, buf):
         self.buf = buf
         self.pos = 0
         self.depth = 0
         self.limit = _DEPTH_LIMIT
+        self.proven = 0
+        self.proven_end = 0
 
     def refuse(self, word):
         return Refusal(word, self.pos)
@@ -960,7 +962,6 @@ def _encode_constraints_at(v, depth):
     _check_constraints(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_constraints(out, v, depth)
-    _decode_constraints_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -995,7 +996,6 @@ def _encode_artifact_at(v, depth):
     _check_artifact(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_artifact(out, v, depth)
-    _decode_artifact_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -1030,7 +1030,6 @@ def _encode_source_at(v, depth):
     _check_source(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_source(out, v, depth)
-    _decode_source_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
@@ -1065,7 +1064,6 @@ def _encode_request_at(v, depth):
     _check_request(v, depth, _DEPTH_LIMIT)
     out = bytearray()
     _write_request(out, v, depth)
-    _decode_request_at(out, depth, _DEPTH_LIMIT)
     return bytes(out)
 
 
