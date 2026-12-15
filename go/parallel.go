@@ -341,12 +341,17 @@ func (r *Runner) parallel(ctx context.Context, rec *job.Record, epoch int64, par
 		file: f, size: p.size,
 		have:       append(job.Ranges(nil), have...),
 		landed:     map[int64]int64{},
+		interval:   r.PersistInterval,
+		landTrace:  r.landTrace,
+		syncLanded: r.syncLanded,
+		landClock:  r.landClock,
 		total:      &r.moved,
 		meter:      r.meterOf(rec.ID),
 		validators: carried.Version(),
 		owner:      carried.Source,
 		onIntent:   func(want job.Want) { onIntent(want); stop() },
 	}
+	w.snapAt = w.now()
 	// The keeper holds the lease here, and reads intent too. Renewal cannot ride
 	// the data callback across eight goroutines, and a range can be minutes on a
 	// thin link — so an owner that only looked at the record when a range landed
@@ -444,6 +449,9 @@ func (r *Runner) parallel(ctx context.Context, rec *job.Record, epoch int64, par
 	close(controlled)
 	<-controlling
 	quiet()
+	// Every range has ended and the ticker has stopped, so no checkpoint starts
+	// after one still running ends.
+	w.awaitKeeping()
 
 	// Read the context BEFORE stopping the keeper: stopping cancels the context
 	// this work ran under, and asking afterwards would report every finished
@@ -590,6 +598,30 @@ type progress struct {
 	// path, and mu is held across a record write.
 	lmu    sync.Mutex
 	landed map[int64]int64
+	// interval is the persistence interval. Half an interval after the last
+	// checkpoint's snapshot, the chunk that lands or the ticker starts the next
+	// checkpoint in the background, and nobody waits for it. A chunk waits only
+	// when a full interval has passed since that snapshot and the checkpoint
+	// has not ended. A disk that syncs within half an interval never holds a
+	// connection, and a crash loses at most one interval of transfer and one
+	// chunk a connection. On a slower disk a crash loses at most two intervals
+	// and one chunk a connection.
+	interval time.Duration
+	// landTrace, when a test sets it on the Runner, hears each chunk a range
+	// writes and each checkpoint of the landed parts: its snapshot and its end,
+	// in order. syncLanded, when set, flushes the partial in place of
+	// (*os.File).Sync; a test holds it to stand for a slow disk.
+	landTrace  func(landEvent)
+	syncLanded func(*os.File) error
+	// landClock, when a test sets it on the Runner, is the clock the
+	// checkpoint schedule reads in place of time.Now.
+	landClock func() time.Time
+	// snapAt is when the last checkpoint read landed. keeping is set while that
+	// checkpoint runs, and kept closes when it ends, so one runs at a time. All
+	// three are guarded by lmu.
+	snapAt  time.Time
+	keeping bool
+	kept    chan struct{}
 	// moved counts the bytes landed in this run, for the segment count's
 	// throughput windows [DL-R55].
 	moved atomic.Int64
@@ -688,26 +720,143 @@ func (p *progress) arrival(start int64) func(int64) {
 			p.meter.add(at - prev)
 			p.landed[start] = at
 		}
+		now := p.now()
+		if p.landTrace != nil {
+			p.landTrace(landEvent{kind: landWritten, start: start, at: now})
+		}
+		for p.interval > 0 {
+			age := now.Sub(p.snapAt)
+			if !p.keeping {
+				if age >= p.interval/2 {
+					p.startKeeping()
+				}
+				break
+			}
+			if age < p.interval {
+				break
+			}
+			// The running checkpoint read what landed a full interval ago or
+			// more: this connection writes again once it has ended.
+			kept := p.kept
+			if p.landTrace != nil {
+				p.landTrace(landEvent{kind: landWaited, start: start, at: now})
+			}
+			p.lmu.Unlock()
+			<-kept
+			p.lmu.Lock()
+			now = p.now()
+		}
 		p.lmu.Unlock()
 	}
 }
 
-// keepLanded checkpoints the landed part of every range still arriving. The
-// offsets are read before the sync, so every byte the checkpoint names was
-// written before the file was flushed.
-func (p *progress) keepLanded() error {
-	p.lmu.Lock()
+type landEventKind byte
+
+const (
+	landWritten  landEventKind = 'w' // a chunk of the range at start landed
+	landSnapshot landEventKind = 's' // a checkpoint read what had landed
+	landKept     landEventKind = 'e' // that checkpoint ended
+	landProved   landEventKind = 'p' // the range at start landed whole
+	landWaited   landEventKind = 'W' // the range at start waits for the checkpoint
+)
+
+type landEvent struct {
+	kind  landEventKind
+	start int64
+	at    time.Time
+	parts int // ranges still arriving that a snapshot names
+}
+
+// startKeeping takes a snapshot of what every range still arriving has landed
+// and checkpoints it in the background. lmu is held and no checkpoint runs.
+func (p *progress) startKeeping() {
+	parts := p.snapshotLanded()
+	go func() {
+		// A refusal that fences this owner cancels the transfer inside record,
+		// and any other failure leaves the next checkpoint to try again.
+		//unchecked: see comment above
+		_ = p.keepParts(parts)
+		p.endKeeping()
+	}()
+}
+
+// snapshotLanded reads the landed part of every range still arriving and marks
+// a checkpoint as running. lmu is held.
+func (p *progress) snapshotLanded() job.Ranges {
 	parts := make(job.Ranges, 0, len(p.landed))
 	for start, at := range p.landed {
 		if at > start {
 			parts = append(parts, job.Range{Start: start, End: at})
 		}
 	}
+	p.snapAt = p.now()
+	p.keeping = true
+	p.kept = make(chan struct{})
+	if p.landTrace != nil {
+		p.landTrace(landEvent{kind: landSnapshot, at: p.snapAt, parts: len(parts)})
+	}
+	return parts
+}
+
+// endKeeping marks the running checkpoint ended and lets the chunks waiting
+// for it go on.
+func (p *progress) endKeeping() {
+	p.lmu.Lock()
+	defer p.lmu.Unlock()
+	if p.landTrace != nil {
+		p.landTrace(landEvent{kind: landKept, at: p.now()})
+	}
+	p.keeping = false
+	close(p.kept)
+}
+
+// now is the time the checkpoint schedule reads.
+func (p *progress) now() time.Time {
+	if p.landClock != nil {
+		return p.landClock()
+	}
+	return time.Now()
+}
+
+// awaitKeeping returns once no checkpoint runs.
+func (p *progress) awaitKeeping() {
+	p.lmu.Lock()
+	for p.keeping {
+		kept := p.kept
+		p.lmu.Unlock()
+		<-kept
+		p.lmu.Lock()
+	}
 	p.lmu.Unlock()
+}
+
+// keepLanded checkpoints the landed part of every range still arriving, once
+// any checkpoint already running has ended, and returns when it is written.
+func (p *progress) keepLanded() error {
+	p.lmu.Lock()
+	for p.keeping {
+		kept := p.kept
+		p.lmu.Unlock()
+		<-kept
+		p.lmu.Lock()
+	}
+	parts := p.snapshotLanded()
+	p.lmu.Unlock()
+	defer p.endKeeping()
+	return p.keepParts(parts)
+}
+
+// keepParts records parts as proven. The offsets were read before the sync, so
+// every byte the checkpoint names was written before the file was flushed.
+func (p *progress) keepParts(parts job.Ranges) error {
 	if len(parts) == 0 {
 		return nil
 	}
-	if err := p.file.Sync(); err != nil {
+	flush := (*os.File).Sync
+	if p.syncLanded != nil {
+		flush = p.syncLanded
+	}
+	if err := flush(p.file); err != nil {
 		return err
 	}
 	p.mu.Lock()
@@ -726,7 +875,9 @@ func (p *progress) keepLanded() error {
 	return p.record()
 }
 
-// landedOnTimer runs keepLanded every PersistInterval until the returned stop.
+// landedOnTimer starts a checkpoint in the background every half
+// PersistInterval, when none runs and the last one's snapshot is half an
+// interval old, until the returned stop. It serves a connection gone quiet.
 // A range that lands whole is proved at once, so the range is the byte bound.
 func (r *Runner) landedOnTimer(p *progress) (stop func()) {
 	if r.PersistInterval <= 0 {
@@ -735,17 +886,22 @@ func (r *Runner) landedOnTimer(p *progress) (stop func()) {
 	done, finished := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(finished)
-		t := time.NewTicker(r.PersistInterval)
+		half := r.PersistInterval / 2
+		if half <= 0 {
+			half = r.PersistInterval
+		}
+		t := time.NewTicker(half)
 		defer t.Stop()
 		for {
 			select {
 			case <-done:
 				return
 			case <-t.C:
-				// A refusal that fences this owner cancels the transfer inside
-				// record; any other failure leaves the next tick to try again.
-				//unchecked: see comment above
-				_ = p.keepLanded()
+				p.lmu.Lock()
+				if !p.keeping && p.now().Sub(p.snapAt) >= r.PersistInterval/2 {
+					p.startKeeping()
+				}
+				p.lmu.Unlock()
 			}
 		}
 	}()
@@ -774,6 +930,9 @@ func (p *progress) proved(rng job.Range) error {
 	p.have = next
 	p.lmu.Lock()
 	delete(p.landed, rng.Start)
+	if p.landTrace != nil {
+		p.landTrace(landEvent{kind: landProved, start: rng.Start, at: p.now()})
+	}
 	p.lmu.Unlock()
 	return p.record()
 }

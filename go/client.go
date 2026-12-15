@@ -167,6 +167,9 @@ type client struct {
 	running map[string]bool
 	// stopped holds, per job, why this client's worker gave up, for Deliver.
 	stopped map[string]*workerStop
+	// deliverWaits, when set by a test, hears that Deliver waits for this
+	// client's worker to end before it answers.
+	deliverWaits func(id string)
 
 	// idle records submissions and starts no worker, for tests that measure
 	// submission alone and run every job explicitly.
@@ -214,6 +217,26 @@ func (s *client) Deliver(ctx context.Context, id string) (*job.Record, error) {
 		if err != nil {
 			return nil, err
 		}
+		if s.ownOutcome(rec, stop) {
+			// This client's worker wrote the outcome and is still running:
+			// releasing its lease is a write to the job's folder, and whoever
+			// waited takes the job as finished and may read or remove that
+			// folder. The answer waits for the worker to end and reads the
+			// record again. The caller's context ends the wait, and the
+			// outcome as read is the answer. A volume that does not answer
+			// holds the worker here, and would hold the caller's own next
+			// step in that folder as well.
+			if s.deliverWaits != nil {
+				s.deliverWaits(id)
+			}
+			select {
+			case <-stop.done:
+				if rec, err = s.runner.Store.Load(id); err != nil {
+					return nil, err
+				}
+			case <-ctx.Done():
+			}
+		}
 		switch {
 		case rec.State == job.StateTransferred:
 			if err := s.TakeDelivery(id); err != nil {
@@ -245,6 +268,27 @@ func (s *client) Deliver(ctx context.Context, id string) (*job.Record, error) {
 			return rec, fmt.Errorf("download: %s is %s and nobody is working on it", id, rec.State)
 		}
 	}
+}
+
+// ownOutcome reports that rec is an outcome this client's worker wrote and that
+// the worker has not ended: the record names this runner's owner and the epoch
+// its running Run holds. Another process's outcome, or one an earlier attempt
+// left, is answered at once.
+func (s *client) ownOutcome(rec *job.Record, stop *workerStop) bool {
+	if stop == nil || rec.Lease.Owner != s.runner.Owner {
+		return false
+	}
+	select {
+	case <-stop.done:
+		return false
+	default:
+	}
+	if !(rec.State == job.StateTransferred || rec.State.Terminal() ||
+		(LastFailure(rec) != nil && s.runner.Store.Claimable(rec))) {
+		return false
+	}
+	epoch, running := s.runner.claims.Load(rec.ID)
+	return running && epoch.(int64) == rec.Lease.Epoch
 }
 
 // unattended reports that nothing is working this job right now.

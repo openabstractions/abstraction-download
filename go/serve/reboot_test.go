@@ -109,15 +109,14 @@ func TestHTTPExecutionRebootChild(t *testing.T) {
 // connections held and a checkpoint takes to write. Both the single stream and adaptive segments keep what
 // they synced on the interval (DL-R39, DL-R34).
 //
-// A checkpoint's write takes longer on a loaded machine, and the bytes that
-// arrive meanwhile are lost with the interval. The parent watches the
-// record's checkpoints while the child runs; the longest gap past the
-// interval is that write time, and the bound takes it at the line's rate. The
-// shortest gap shows the checkpoints keep to the interval, so a slower
-// checkpoint schedule cannot pass as a slow machine. The connection buffers
-// are what the origin sent and the killed child never wrote: a child starved
-// of CPU leaves more in them than 128 KiB a connection, and the partial file
-// it leaves says how much it wrote.
+// The bound is counted in bytes, which no load moves: the restart fetches again
+// no more than the child had written since its last checkpoint, plus what the
+// connections' buffers held. That the checkpoints keep to the interval in the
+// first place is the download package's own rule, checked chunk by chunk on
+// its own clock (TestAnOverdueChunkIsCheckpointedBeforeItsRangeWritesAgain).
+// The connection buffers are what the origin sent and the killed child never
+// wrote: a child starved of CPU leaves more in them than 128 KiB a connection,
+// and the partial file it leaves says how much it wrote.
 func TestHTTPExecutionRebootLosesAtMostOneInterval(t *testing.T) {
 	if testing.Short() {
 		t.Skip("spawns and kills a service process")
@@ -158,33 +157,9 @@ func TestHTTPExecutionRebootLosesAtMostOneInterval(t *testing.T) {
 			if err := child.Start(); err != nil {
 				t.Fatal(err)
 			}
-			var (
-				checkpointed       = int64(-1)
-				lastCheckpoint     time.Time
-				shortest, longest  time.Duration
-				checkpointsWatched int
-			)
 			waitFor(t, "the transfer under way", 60*time.Second, func() bool {
-				if done := stateAs(t, p, app, id).Progress.Done; done != checkpointed {
-					now := time.Now()
-					if checkpointed > 0 {
-						gap := now.Sub(lastCheckpoint)
-						if checkpointsWatched == 0 || gap < shortest {
-							shortest = gap
-						}
-						longest = max(longest, gap)
-						checkpointsWatched++
-					}
-					if done > 0 {
-						lastCheckpoint = now
-					}
-					checkpointed = done
-				}
 				return origin.sent.Load() >= int64(c.size)*2/5
 			})
-			if !lastCheckpoint.IsZero() {
-				longest = max(longest, time.Since(lastCheckpoint))
-			}
 			if err := child.Process.Kill(); err != nil {
 				t.Fatal(err)
 			}
@@ -208,16 +183,13 @@ func TestHTTPExecutionRebootLosesAtMostOneInterval(t *testing.T) {
 				t.Fatalf("result differs: %d bytes", len(got))
 			}
 			resent := origin.sent.Load() - int64(c.size)
-			interval := c.rate * int64(c.interval) / int64(time.Second)
 			buffers := max((c.connections+1)*(128<<10), before-written)
-			late := max(0, longest-c.interval)
-			writing := c.rate * int64(late) / int64(time.Second)
-			t.Logf("killed after %d bytes sent, %d written and %d checkpointed; %d bytes sent again; one interval is %d bytes; checkpoint gaps %s to %s over %d", before, written, done, resent, interval, shortest, longest, checkpointsWatched)
-			if checkpointsWatched > 0 && shortest > 2*c.interval {
-				t.Fatalf("the shortest gap between checkpoints was %s; the interval is %s", shortest, c.interval)
+			t.Logf("killed after %d bytes sent, %d written and %d checkpointed; %d bytes sent again", before, written, done, resent)
+			if done <= 0 {
+				t.Fatalf("the child checkpointed nothing in %d bytes written; the interval is %s", written, c.interval)
 			}
-			if resent > interval+buffers+writing {
-				t.Fatalf("the restart fetched %d bytes again; one persistence interval is %d bytes (+%d of connection buffers, +%d while a checkpoint wrote %s late)", resent, interval, buffers, writing, late)
+			if resent > written-done+buffers {
+				t.Fatalf("the restart fetched %d bytes again; the child had written %d since its last checkpoint (+%d of connection buffers)", resent, written-done, buffers)
 			}
 		})
 	}

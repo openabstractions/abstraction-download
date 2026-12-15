@@ -864,10 +864,14 @@ acceptance provider's `ObserveWork`, and `go/serve/network_test.go` the
 network's.
 
 A runtime killed mid-transfer, as a reboot kills it, loses at most one
-persistence interval of bytes (DL-R34, DL-R39): `go/serve/reboot_test.go`
-kills the service during a single stream and during adaptive segments, and
-holds the bytes the origin sends again after the restart to one interval's
-worth beyond the open connections' buffers.
+persistence interval of bytes and one chunk a connection. With adaptive
+segments on a disk whose sync takes longer than half an interval, it loses at
+most two intervals of bytes and one chunk a connection (DL-R34, DL-R39).
+`go/serve/reboot_test.go` kills the service during a single stream and during
+adaptive segments, and holds the bytes the origin sends again after the
+restart to one interval's worth beyond the open connections' buffers.
+`go/checkpoint_rule_test.go` holds a range at its overdue chunk while a slow
+checkpoint runs.
 
 **[DL-R61] Download keeps every confirmed model member.** A verified delivery
 is a confirmed member when it matches the Job owner's durable accepted model

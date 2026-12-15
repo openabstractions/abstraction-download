@@ -276,6 +276,14 @@ type Runner struct {
 	owners sync.Map
 	// marks holds each running job's provenance marks [DL-R54].
 	marks sync.Map
+	// claims holds, per job id, the epoch this runner's Run holds while it
+	// runs, for a waiter to tell this runner's outcome from another's.
+	claims sync.Map
+	// landTrace and syncLanded are test hooks a segmented transfer reads when
+	// it starts; see progress.
+	landTrace  func(landEvent)
+	syncLanded func(*os.File) error
+	landClock  func() time.Time
 	// joinChecks keeps credential Checks for join decisions briefly.
 	joinChecks credentialCheckCache
 }
@@ -306,6 +314,8 @@ func (r *Runner) Run(ctx context.Context, id string) error {
 		return err
 	}
 	epoch := rec.Lease.Epoch
+	r.claims.Store(id, epoch)
+	defer r.claims.CompareAndDelete(id, epoch)
 	// The job's requests carry its account's credentials [DL-R53].
 	ctx = withAccount(ctx, r.accountOf(id))
 	holder := r.Wake
