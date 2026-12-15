@@ -82,6 +82,8 @@ func TestFolderSettingIsTheSourceAndTheStateFileFollows(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		refused = "/dev/x"
 	}
+	// The process logs a refused value once; this run starts with none seen.
+	refusedSettings.Delete(refused)
 	mu.Lock()
 	value, readable = refused, true
 	mu.Unlock()

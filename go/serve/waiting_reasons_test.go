@@ -108,15 +108,17 @@ func TestWaitingDownloadsNameHowManyAreAhead(t *testing.T) {
 // Background work paused or held for interactive work says so [DL-R46].
 func TestBackgroundDownloadNamesTheInteractiveOneAhead(t *testing.T) {
 	big, small := testBody(16<<20), testBody(8<<20)
-	line := &line{rate: 2 << 20, bodies: map[string][]byte{"/big": big, "/small": small}}
+	hold := newLineHold("/big", len(big)/2)
+	line := &line{rate: 2 << 20, bodies: map[string][]byte{"/big": big, "/small": small}, hold: hold}
 	server := origin(t, line)
+	t.Cleanup(hold.open)
 	classes := &download.Classes{}
 	p, _ := waitingService(t, "yield-owner", nil, HTTPExecution{Classes: classes})
 	app := appBinding(t, "app.exe")
 	bg, bgOperation := submitAs(t, p, app, "big", requestOf(t, big, server.URL+"/big"))
 	classes.Set(bgOperation, download.ClassBackground)
 	execute(t, p)
-	waitFor(t, "the background download under way", 20*time.Second, func() bool { return line.total("/big") > 0 })
+	waitHeld(t, hold.reached, "the background download at the held offset")
 	_, fgOperation := submitAs(t, p, app, "small", requestOf(t, small, server.URL+"/small"))
 	classes.Raise(fgOperation)
 	waitWord(t, p, app, bg, "pool:interactive")

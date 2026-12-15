@@ -1,6 +1,7 @@
 package serve
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -18,25 +19,29 @@ import (
 	"github.com/openabstractions/abstraction-job/go/acceptanceprovider"
 )
 
-// operatorContract is the wire name of the person's download operator
-// (DL-O1).
+// operatorContract is the wire name of the person's download operator.
 const operatorContract = "abstraction.download/operator@1"
 
-// Fallback titles for an app the directory does not name (DL-O2).
+// Fallback titles for an app the directory does not name.
 const (
 	titleOwn     = "OpenAbstractions"
 	titleUnknown = "Another program"
 )
 
 // KindOperatorContract names the operator service the download execution
-// serves on the job provider endpoint (DL-O1).
+// serves on the job provider endpoint.
 func (HTTPExecution) KindOperatorContract() string { return operatorContract }
 
 // KindOperatorService serves abstraction.download/operator@1 for one
-// connection. Every call asks view for its decision before reading anything
-// (DL-O1).
+// connection. Every call asks view for its decision before reading anything.
 func (e HTTPExecution) KindOperatorService(view *acceptanceprovider.KindView) api.ServedService {
-	return &operators.DownloadOperatorDispatcher{Handler: downloadOperator{view: view, e: e}}
+	return &operators.DownloadOperatorDispatcher{
+		Handler: downloadOperator{view: view, e: e},
+		// Each call's checks take the caller's deadline.
+		HandlerFor: func(ctx context.Context) operators.DownloadOperator {
+			return downloadOperator{view: view.WithContext(ctx), e: e}
+		},
+	}
 }
 
 type downloadOperator struct {
@@ -45,7 +50,7 @@ type downloadOperator struct {
 }
 
 // ListDownloads lists the units of work holding a download, with the app
-// that asked and the service's live figures (DL-O2).
+// that asked and the service's live figures.
 func (o downloadOperator) ListDownloads(cursor string, limit int64) (operators.DownloadPage, error) {
 	refused := func(outcome api.InventoryOutcome) (operators.DownloadPage, error) {
 		return operators.DownloadPage{Outcome: outcome, Rows: []operators.DownloadRow{}}, nil
@@ -57,8 +62,27 @@ func (o downloadOperator) ListDownloads(cursor string, limit int64) (operators.D
 		return refused(api.InventoryOutcomeForbidden)
 	}
 	now := time.Now()
+	store := o.view.Store()
 	page := acceptanceprovider.ListKindUnits(o.view, cursor, limit, func(u acceptanceprovider.KindUnit) (operators.DownloadRow, bool) {
-		return o.e.downloadRow(u, now)
+		row, keep := o.e.downloadRow(u, now)
+		if keep {
+			// The bytes ended downloads keep in OA's work folder.
+			words := map[string]bool{}
+			for _, n := range u.Nodes {
+				row.PartialBytes += download.KeptBytes(store, n.Record)
+				if n.Record != nil && n.Record.Kind == download.Kind {
+					words[download.SourceWord(n.Record)] = true
+				}
+			}
+			// A unit names where its bytes came from only when every
+			// download in it names the same place.
+			if len(words) == 1 {
+				for word := range words {
+					row.Source = word
+				}
+			}
+		}
+		return row, keep
 	})
 	return operators.DownloadPage{Outcome: page.Outcome, Rows: page.Rows, Next: page.Next, Complete: page.Complete}, nil
 }
@@ -68,8 +92,8 @@ func terminalState(s api.WorkState) bool {
 	return s == api.WorkStateComplete || s == api.WorkStateFailed || s == api.WorkStateCancelled
 }
 
-// downloadRow is one unit's row, or false when the unit holds no download
-// (DL-O2). A row carries no host, locator, credential name, path, subject or
+// downloadRow is one unit's row, or false when the unit holds no download.
+// A row carries no host, locator, credential name, path, subject or
 // account.
 func (e HTTPExecution) downloadRow(u acceptanceprovider.KindUnit, now time.Time) (operators.DownloadRow, bool) {
 	var downloads []acceptanceprovider.KindNode
@@ -187,7 +211,7 @@ func (e HTTPExecution) downloadRow(u acceptanceprovider.KindUnit, now time.Time)
 // rowFailure is the unit's failure with a message of closed text: DL-G8's
 // plain reason for an egress refusal, the disk floor's sizes, or the cause
 // in words. The unit's own message can name a host, a locator, a person's
-// note or a credential, which a row never carries (DL-O2).
+// note or a credential, which a row never carries.
 func rowFailure(f *api.WorkFailure, refusal string) *api.WorkFailure {
 	if f == nil {
 		return nil
@@ -211,7 +235,7 @@ func rowFailure(f *api.WorkFailure, refusal string) *api.WorkFailure {
 
 // rowLabel is the unit's label. A label the provider derived names the
 // source's host (DeriveLabel), which a row never carries, so the row reads
-// the file's name alone (DL-O2).
+// the file's name alone.
 func rowLabel(u acceptanceprovider.KindUnit) string {
 	if len(u.Nodes) == 0 || !u.Nodes[0].Snapshot.LabelDerived || u.Unit.Label != u.Nodes[0].Snapshot.Label {
 		return u.Unit.Label
@@ -236,14 +260,14 @@ func classRank(c download.Class) int {
 }
 
 // titleFallbacks keeps one log line per program per process for an app the
-// directory does not name (DL-O2).
+// directory does not name.
 var titleFallbacks sync.Map
 
 // appTitle is the display title of the program the provider authenticated
 // for a unit: the directory's title; OpenAbstractions for the runtime and its
 // operator programs; the program file's base name without its extension;
 // or "Another program" for a subject with no local file. It never carries a
-// path, an account or a subject (DL-O2).
+// path, an account or a subject.
 func (e HTTPExecution) appTitle(owner *acceptanceprovider.AuthenticatedSubject) string {
 	if owner == nil || owner.Program == "" {
 		return titleUnknown
@@ -308,7 +332,7 @@ func operationID(id string) bool {
 }
 
 // RaiseOperation raises every unfinished download in reach of id to
-// interactive, for the person (DL-O3).
+// interactive, for the person.
 func (o downloadOperator) RaiseOperation(id string) (api.OperatorIntent, error) {
 	answer := func(outcome api.OperatorIntentOutcome) (api.OperatorIntent, error) {
 		return api.OperatorIntent{Outcome: outcome}, nil

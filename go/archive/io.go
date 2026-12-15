@@ -337,3 +337,26 @@ func pruneQueue(queue string, items []queued) []queued {
 	}
 	return kept
 }
+
+// QueuedSources lists the files the write-back queue still copies to the
+// archive folder. Each stays where it is until its copy is written: no
+// clean-up removes a file listed here. A queue that cannot be read lists
+// nothing and reports the error.
+func QueuedSources() ([]string, error) {
+	queue, err := queueDir()
+	if err != nil {
+		return nil, err
+	}
+	if _, err := os.Stat(queue); errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	} else if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, item := range readQueue(queue) {
+		if item.source != "" {
+			out = append(out, item.source)
+		}
+	}
+	return out, nil
+}

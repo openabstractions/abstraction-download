@@ -36,6 +36,7 @@ import (
 	"time"
 
 	dl "github.com/openabstractions/abstraction-download/go"
+	"github.com/openabstractions/abstraction-download/go/abstraction/download/operators"
 	job "github.com/openabstractions/abstraction-job/go"
 	wire "github.com/openabstractions/abstraction-job/go/rec"
 	watch "github.com/openabstractions/abstraction-watch/go"
@@ -108,14 +109,14 @@ func capabilitiesWith(fixture string, fetchers *dl.Fetchers) string {
 // provenance@1 is reused by its owner alone [DL-R54]. Each payload carries its
 // own fallback, and a reader that refused the record over one would contradict
 // it.
-var downloadExtensions = []string{
+// The raise extensions come from the operator schema's list, restarted@1 included.
+var downloadExtensions = append([]string{
 	dl.FailureExtension,
 	dl.FailureCauseExtension,
 	dl.WaitingExtension,
 	dl.ScheduleExtension,
-	dl.RaiseExtension,
 	dl.ProvenanceExtension,
-}
+}, operators.RaiseExtensions...)
 
 // models is the content-set roster: every name this implementation can read,
 // and whether it may be marked critical. A record naming anything absent here

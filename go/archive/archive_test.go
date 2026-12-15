@@ -69,10 +69,12 @@ func TestWriteBackRepairsTruncatedMemberWhileHashMakesProgress(t *testing.T) {
 			entry := putEntry(t, folder, want.SHA256, truncated)
 			source := putNamed(t, t.TempDir(), "download.bin", body)
 
+			// The hash reads alone run under the short stall limit; the
+			// archive's other reads and writes keep the product's own, so
+			// a loaded machine slowing them is no stall.
 			const limit = 360 * time.Millisecond
 			savedLimit, savedReader := stallLimit, archiveMemberHashReader
-			stallLimit = limit
-			reader := &archiveRepairFixtureReader{}
+			reader := &archiveRepairFixtureReader{limit: limit, outside: savedLimit}
 			if name == "slow" {
 				// Each read takes a fraction of the limit. The full digest
 				// needs more than one limit even though reads make progress.
@@ -110,6 +112,9 @@ type archiveRepairFixtureReader struct {
 	io.Reader
 	delay        time.Duration
 	chunk        int // bytes per read; 16 when unset
+	// limit, when set, is stallLimit for the inner read alone; outside is
+	// stallLimit again after it.
+	limit, outside time.Duration
 	reads, bytes int
 }
 
@@ -119,7 +124,13 @@ func (r *archiveRepairFixtureReader) Read(p []byte) (int, error) {
 	if chunk == 0 {
 		chunk = 16
 	}
+	if r.limit != 0 {
+		stallLimit = r.limit
+	}
 	n, err := r.Reader.Read(p[:min(len(p), chunk)])
+	if r.limit != 0 {
+		stallLimit = r.outside
+	}
 	if n > 0 {
 		r.reads++
 		r.bytes += n
@@ -615,8 +626,13 @@ func TestArchiveWriteBackFixtureChild(t *testing.T) {
 // runs the write-back and the walks in the test's goroutine.
 func fixture(t *testing.T) (folder string) {
 	t.Helper()
+	// A write-back or late folder answer an earlier test started ends
+	// before this test's state exists, and this test's own end before its
+	// state goes: neither reaches another test's queue.
+	settleBackground()
 	UseState(filepath.Join(t.TempDir(), "state"))
 	t.Cleanup(func() { UseState("") })
+	t.Cleanup(settleBackground)
 	folder = filepath.Join(t.TempDir(), "archive")
 	if err := os.MkdirAll(folder, 0o700); err != nil {
 		t.Fatal(err)

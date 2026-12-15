@@ -10,6 +10,21 @@ interface FrameTransport {
   writeFrame(frame: Uint8Array): Promise<void>;
 }
 
+export type DeletePartialOutcome = (typeof DeletePartialOutcome)[keyof typeof DeletePartialOutcome];
+export declare const DeletePartialOutcome: Readonly<{ Deleted: "deleted"; NothingKept: "nothing_kept"; Unfinished: "unfinished"; InUse: "in_use"; Unsupported: "unsupported"; Invalid: "invalid"; Unknown: "unknown"; Forbidden: "forbidden"; Unavailable: "unavailable" }>;
+
+// deleted carries the bytes removed. reason is display-grade text, never a
+// path: on forbidden it names where the person can act. nothing_kept means the
+// unit's ended downloads keep no bytes in OA's work folder. unfinished means a
+// download in the unit has not ended: cancel it first. in_use means a live
+// download is reading those bytes (DL-R28) or the archive writer is copying
+// them.
+export interface DeletePartialResult {
+  outcome: DeletePartialOutcome | (string & {});
+  freed: bigint;
+  reason: string;
+}
+
 export declare class DispatchError extends Error {
   constructor(code: string);
   code: string;
@@ -22,6 +37,10 @@ export declare class DownloadOperatorClient {
   listDownloads(cursor: string, limit: bigint): Promise<DownloadPage>;
   /** Raise every unfinished download in the unit holding this id to interactive, outside its application's limit of four interactive jobs (DL-R52), as the Panel's Download now does. The id follows CancelOperation's rules, and the raise reaches what PauseOperation reaches. It leaves intent unchanged and cannot be lowered. Unsupported: the unit holds no unfinished download. Each call is gated by abstraction.download/schedule.raise on resource abstraction.download/operator@1 before any record is read (DL-O3). An earlier runtime serves no abstraction.download/operator@1: resolution finds no provider, or its endpoint answers unknown_service. */
   raiseOperation(operationId: string): Promise<dependencyAcceptance.OperatorIntent>;
+  /** Start the unit's cancelled or failed downloads again as new jobs in the same owner's scope, each continuing from the proven bytes its predecessor kept. The unit is reached under CancelOperation's id rules. Each successor records abstraction.download/restarted@1 naming the job it continues. Its sources are tried in the order any download's are, the person's download archive first. A cancelled download starts again only through this call. Gated by abstraction.download/operation.restart on resource abstraction.download/operator@1 before any record is read (DL-O5). */
+  restartOperation(operationId: string): Promise<RestartResult>;
+  /** Delete the bytes and checkpoints the unit's ended downloads keep in OA's work folder. A partial beside an application's own destination is the application's and stays. A later RestartOperation starts from the archive or from zero. Gated by abstraction.download/partial.delete on resource abstraction.download/operator@1 before any record is read (DL-O7). */
+  deletePartial(operationId: string): Promise<DeletePartialResult>;
 }
 
 export declare const DownloadOperatorService: Readonly<{ wireName: "abstraction.download/operator@1"; Client: typeof DownloadOperatorClient }>;
@@ -51,7 +70,9 @@ export interface DownloadPage {
 // and reason its plain words (DL-O4). Refusal is the egress rule from
 // refusal_rules that failed the unit. Updated_at is when the unit last changed:
 // for a unit that ended, when it ended. Digest names the content of a unit that
-// holds one completed download. A row carries no host, locator, credential
+// holds one completed download. Partial_bytes sums the bytes its ended
+// downloads keep in OA's work folder, and source is a source_words word for
+// where its bytes came from (DL-O6). A row carries no host, locator, credential
 // name, path, subject or account.
 export interface DownloadRow {
   head: string;
@@ -74,18 +95,40 @@ export interface DownloadRow {
   refusal: string;
   updatedAt: string;
   digest: string;
+  partialBytes: bigint;
+  source: string;
 }
 
 // JsonRecords maps each record name toJson and fromJson take to its type.
 export interface JsonRecords {
   DownloadRow: DownloadRow;
   DownloadPage: DownloadPage;
+  RestartResult: RestartResult;
+  DeletePartialResult: DeletePartialResult;
 }
 
 export declare class Refusal extends Error {
   constructor(word: string, offset: number);
   word: "malformed" | "bad_string" | "number_spelling" | "wrong_type" | "depth_exceeded" | "duplicate_key" | "bad_timestamp" | "duplicate_field" | "unknown_field" | "missing_field" | "bad_enum" | "bad_value" | "trailing_bytes";
   offset: number;
+}
+
+export type RestartOutcome = (typeof RestartOutcome)[keyof typeof RestartOutcome];
+export declare const RestartOutcome: Readonly<{ Restarted: "restarted"; Unfinished: "unfinished"; Complete: "complete"; Unsupported: "unsupported"; Invalid: "invalid"; Unknown: "unknown"; Forbidden: "forbidden"; Unavailable: "unavailable"; AppRemoved: "app_removed"; NotPermitted: "not_permitted" }>;
+
+// restarted carries the successor's head operation id and the bytes it
+// continues from. app_removed means the application that asked for the download
+// was removed, and its work starts no more. not_permitted means the
+// application's permission to download is off; reason says which permission and
+// where the person turns it on. reason is display-grade text, never a path.
+// unfinished means a download in the unit has not ended: resume or raise it
+// instead. complete means every download in the unit was delivered. unsupported
+// means the unit holds no download.
+export interface RestartResult {
+  outcome: RestartOutcome | (string & {});
+  operation: string;
+  keptBytes: bigint;
+  reason: string;
 }
 
 export declare class ServiceError extends Error {
@@ -98,31 +141,45 @@ export declare const ServiceErrorCode: Readonly<{ HandlerError: "handler_error";
 
 export declare function decode(data: Uint8Array): DownloadPage;
 
+export declare function decodeDeletePartialResult(data: Uint8Array): DeletePartialResult;
+
 export declare function decodeDownloadPage(data: Uint8Array): DownloadPage;
 
 export declare function decodeDownloadRow(data: Uint8Array): DownloadRow;
+
+export declare function decodeRestartResult(data: Uint8Array): RestartResult;
 
 export declare const downloadOperatorContract: "abstraction.download/operator@1";
 
 export declare function encode(v: DownloadPage): Uint8Array;
 
+export declare function encodeDeletePartialResult(v: DeletePartialResult): Uint8Array;
+
 export declare function encodeDownloadPage(v: DownloadPage): Uint8Array;
 
 export declare function encodeDownloadRow(v: DownloadRow): Uint8Array;
 
+export declare function encodeRestartResult(v: RestartResult): Uint8Array;
+
 export declare const fromJson: <K extends keyof JsonRecords>(kind: K, data: Uint8Array) => JsonRecords[K];
+
+export declare function newDeletePartialResult(): DeletePartialResult;
 
 export declare function newDownloadPage(): DownloadPage;
 
 export declare function newDownloadRow(): DownloadRow;
 
-export declare const raiseExtensions: readonly ["abstraction.download/raised@1"];
+export declare function newRestartResult(): RestartResult;
+
+export declare const raiseExtensions: readonly ["abstraction.download/raised@1", "abstraction.download/restarted@1"];
 
 export declare const refusalRules: readonly ["scheme", "credential", "redirect", "address", "local_network", "refused_host"];
 
 export declare function resolveDownloadOperator(machine: { resolveService(contract: string, options?: { guarantees?: string[]; scope?: "any" | "local" | "remote"; waitMs?: number }): Promise<FrameTransport> }, options?: { guarantees?: string[]; scope?: "any" | "local" | "remote" }): Promise<DownloadOperatorClient>;
 
-export declare const resourceActions: readonly ["abstraction.download/operator.read", "abstraction.download/schedule.raise"];
+export declare const resourceActions: readonly ["abstraction.download/operator.read", "abstraction.download/schedule.raise", "abstraction.download/operation.restart", "abstraction.download/partial.delete"];
+
+export declare const sourceWords: readonly ["archive", "this_pc", "internet", "mixed"];
 
 export declare const toJson: <K extends keyof JsonRecords>(kind: K, value: JsonRecords[K]) => Uint8Array;
 

@@ -205,6 +205,75 @@ type oaImported1 = oa_dependency_acceptance.WorkProgress
 type oaImported2 = oa_dependency_acceptance.WorkFailure
 type oaImported4 = oa_dependency_acceptance.OperatorIntent
 
+// RestartOutcome is an open vocabulary: a reader keeps a word it has never heard, so
+// a value may be none of the constants below. RestartOutcome(word) and string(v)
+// convert between the raw word and the vocabulary.
+type RestartOutcome string
+
+const (
+	RestartOutcomeRestarted    RestartOutcome = "restarted"
+	RestartOutcomeUnfinished   RestartOutcome = "unfinished"
+	RestartOutcomeComplete     RestartOutcome = "complete"
+	RestartOutcomeUnsupported  RestartOutcome = "unsupported"
+	RestartOutcomeInvalid      RestartOutcome = "invalid"
+	RestartOutcomeUnknown      RestartOutcome = "unknown"
+	RestartOutcomeForbidden    RestartOutcome = "forbidden"
+	RestartOutcomeUnavailable  RestartOutcome = "unavailable"
+	RestartOutcomeAppRemoved   RestartOutcome = "app_removed"
+	RestartOutcomeNotPermitted RestartOutcome = "not_permitted"
+)
+
+// RestartOutcomeValues returns every member of RestartOutcome in declaration order, in a new slice.
+func RestartOutcomeValues() []RestartOutcome {
+	return []RestartOutcome{RestartOutcomeRestarted, RestartOutcomeUnfinished, RestartOutcomeComplete, RestartOutcomeUnsupported, RestartOutcomeInvalid, RestartOutcomeUnknown, RestartOutcomeForbidden, RestartOutcomeUnavailable, RestartOutcomeAppRemoved, RestartOutcomeNotPermitted}
+}
+
+// IsKnown reports whether v is a declared member of RestartOutcome.
+func (v RestartOutcome) IsKnown() bool { return v.Known() }
+
+// Known reports whether v is a member of RestartOutcome.
+func (v RestartOutcome) Known() bool {
+	switch v {
+	case RestartOutcomeRestarted, RestartOutcomeUnfinished, RestartOutcomeComplete, RestartOutcomeUnsupported, RestartOutcomeInvalid, RestartOutcomeUnknown, RestartOutcomeForbidden, RestartOutcomeUnavailable, RestartOutcomeAppRemoved, RestartOutcomeNotPermitted:
+		return true
+	}
+	return false
+}
+
+// DeletePartialOutcome is an open vocabulary: a reader keeps a word it has never heard, so
+// a value may be none of the constants below. DeletePartialOutcome(word) and string(v)
+// convert between the raw word and the vocabulary.
+type DeletePartialOutcome string
+
+const (
+	DeletePartialOutcomeDeleted     DeletePartialOutcome = "deleted"
+	DeletePartialOutcomeNothingKept DeletePartialOutcome = "nothing_kept"
+	DeletePartialOutcomeUnfinished  DeletePartialOutcome = "unfinished"
+	DeletePartialOutcomeInUse       DeletePartialOutcome = "in_use"
+	DeletePartialOutcomeUnsupported DeletePartialOutcome = "unsupported"
+	DeletePartialOutcomeInvalid     DeletePartialOutcome = "invalid"
+	DeletePartialOutcomeUnknown     DeletePartialOutcome = "unknown"
+	DeletePartialOutcomeForbidden   DeletePartialOutcome = "forbidden"
+	DeletePartialOutcomeUnavailable DeletePartialOutcome = "unavailable"
+)
+
+// DeletePartialOutcomeValues returns every member of DeletePartialOutcome in declaration order, in a new slice.
+func DeletePartialOutcomeValues() []DeletePartialOutcome {
+	return []DeletePartialOutcome{DeletePartialOutcomeDeleted, DeletePartialOutcomeNothingKept, DeletePartialOutcomeUnfinished, DeletePartialOutcomeInUse, DeletePartialOutcomeUnsupported, DeletePartialOutcomeInvalid, DeletePartialOutcomeUnknown, DeletePartialOutcomeForbidden, DeletePartialOutcomeUnavailable}
+}
+
+// IsKnown reports whether v is a declared member of DeletePartialOutcome.
+func (v DeletePartialOutcome) IsKnown() bool { return v.Known() }
+
+// Known reports whether v is a member of DeletePartialOutcome.
+func (v DeletePartialOutcome) Known() bool {
+	switch v {
+	case DeletePartialOutcomeDeleted, DeletePartialOutcomeNothingKept, DeletePartialOutcomeUnfinished, DeletePartialOutcomeInUse, DeletePartialOutcomeUnsupported, DeletePartialOutcomeInvalid, DeletePartialOutcomeUnknown, DeletePartialOutcomeForbidden, DeletePartialOutcomeUnavailable:
+		return true
+	}
+	return false
+}
+
 // ServiceErrorCode is an open vocabulary: a reader keeps a word it has never heard, so
 // a value may be none of the constants below. ServiceErrorCode(word) and string(v)
 // convert between the raw word and the vocabulary.
@@ -818,9 +887,11 @@ func (v EndpointDescriptionOutcome) Known() bool {
 	return ok
 }
 
-var ResourceActions = []string{"abstraction.download/operator.read", "abstraction.download/schedule.raise"}
+var ResourceActions = []string{"abstraction.download/operator.read", "abstraction.download/schedule.raise", "abstraction.download/operation.restart", "abstraction.download/partial.delete"}
 
-var RaiseExtensions = []string{"abstraction.download/raised@1"}
+var RaiseExtensions = []string{"abstraction.download/raised@1", "abstraction.download/restarted@1"}
+
+var SourceWords = []string{"archive", "this_pc", "internet", "mixed"}
 
 var RefusalRules = []string{"scheme", "credential", "redirect", "address", "local_network", "refused_host"}
 
@@ -837,7 +908,9 @@ var RefusalRules = []string{"scheme", "credential", "redirect", "address", "loca
 // and reason its plain words (DL-O4). Refusal is the egress rule from
 // refusal_rules that failed the unit. Updated_at is when the unit last changed:
 // for a unit that ended, when it ended. Digest names the content of a unit that
-// holds one completed download. A row carries no host, locator, credential
+// holds one completed download. Partial_bytes sums the bytes its ended
+// downloads keep in OA's work folder, and source is a source_words word for
+// where its bytes came from (DL-O6). A row carries no host, locator, credential
 // name, path, subject or account.
 type DownloadRow struct {
 	Head                  string
@@ -860,6 +933,8 @@ type DownloadRow struct {
 	Refusal               string
 	UpdatedAt             string
 	Digest                string
+	PartialBytes          int64
+	Source                string
 }
 
 // Rows of every caller scope's units that hold a download, each once at its
@@ -872,6 +947,33 @@ type DownloadPage struct {
 	Rows     []DownloadRow
 	Next     string
 	Complete bool
+}
+
+// restarted carries the successor's head operation id and the bytes it
+// continues from. app_removed means the application that asked for the download
+// was removed, and its work starts no more. not_permitted means the
+// application's permission to download is off; reason says which permission and
+// where the person turns it on. reason is display-grade text, never a path.
+// unfinished means a download in the unit has not ended: resume or raise it
+// instead. complete means every download in the unit was delivered. unsupported
+// means the unit holds no download.
+type RestartResult struct {
+	Outcome   RestartOutcome
+	Operation string
+	KeptBytes int64
+	Reason    string
+}
+
+// deleted carries the bytes removed. reason is display-grade text, never a
+// path: on forbidden it names where the person can act. nothing_kept means the
+// unit's ended downloads keep no bytes in OA's work folder. unfinished means a
+// download in the unit has not ended: cancel it first. in_use means a live
+// download is reading those bytes (DL-R28) or the archive writer is copying
+// them.
+type DeletePartialResult struct {
+	Outcome DeletePartialOutcome
+	Freed   int64
+	Reason  string
 }
 
 // The one refusal record every OA service carries beside a refusing outcome
@@ -959,6 +1061,14 @@ type oaDownloadOperatorRaiseOperationArguments struct {
 	OperationID string
 }
 
+type oaDownloadOperatorRestartOperationArguments struct {
+	OperationID string
+}
+
+type oaDownloadOperatorDeletePartialArguments struct {
+	OperationID string
+}
+
 type oaServiceFrame struct {
 	Version   int32
 	Service   string
@@ -986,6 +1096,14 @@ type oaDownloadOperatorListDownloadsResult struct {
 
 type oaDownloadOperatorRaiseOperationResult struct {
 	Value oaImported4
+}
+
+type oaDownloadOperatorRestartOperationResult struct {
+	Value RestartResult
+}
+
+type oaDownloadOperatorDeletePartialResult struct {
+	Value DeletePartialResult
 }
 
 func encDownloadRow(out []byte, v *DownloadRow, depth int) []byte {
@@ -1036,6 +1154,12 @@ func encDownloadRow(out []byte, v *DownloadRow, depth int) []byte {
 		if c := v.Digest[i]; !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == ':' || c == '_' || c == '.' || c == '-') {
 			panic(&Refusal{Word: "bad_value", Offset: 0})
 		}
+	}
+	if v.PartialBytes < 0 || v.PartialBytes > 9223372036854775807 {
+		panic(&Refusal{Word: "bad_value", Offset: 0})
+	}
+	if n := len(v.Source); n > 16 {
+		panic(&Refusal{Word: "bad_value", Offset: 0})
 	}
 	if !(v.State).Known() {
 		panic(&Refusal{Word: "bad_enum", Offset: 0})
@@ -1198,6 +1322,22 @@ func encDownloadRow(out []byte, v *DownloadRow, depth int) []byte {
 		out = append(out, ':', ' ')
 		out = esc(out, v.Digest)
 	}
+	if v.PartialBytes != 0 {
+		out = append(out, ',')
+		out = append(out, '\n')
+		out = pad(out, depth+1)
+		out = esc(out, "partial_bytes")
+		out = append(out, ':', ' ')
+		out = num(out, v.PartialBytes)
+	}
+	if v.Source != "" {
+		out = append(out, ',')
+		out = append(out, '\n')
+		out = pad(out, depth+1)
+		out = esc(out, "source")
+		out = append(out, ':', ' ')
+		out = esc(out, v.Source)
+	}
 	out = append(out, '\n')
 	out = pad(out, depth)
 	return append(out, '}')
@@ -1240,6 +1380,100 @@ func encDownloadPage(out []byte, v *DownloadPage, depth int) []byte {
 		out = append(out, 't', 'r', 'u', 'e')
 	} else {
 		out = append(out, 'f', 'a', 'l', 's', 'e')
+	}
+	out = append(out, '\n')
+	out = pad(out, depth)
+	return append(out, '}')
+}
+
+func encRestartResult(out []byte, v *RestartResult, depth int) []byte {
+	if n := len(v.Operation); n != 0 && (n < 1 || n > 256) {
+		panic(&Refusal{Word: "bad_value", Offset: 0})
+	}
+	for _, c := range v.Operation {
+		if c < 0x20 || c >= 0x7f && c <= 0x9f {
+			panic(&Refusal{Word: "bad_value", Offset: 0})
+		}
+	}
+	if v.KeptBytes < 0 || v.KeptBytes > 9223372036854775807 {
+		panic(&Refusal{Word: "bad_value", Offset: 0})
+	}
+	if n := len(v.Reason); n > 200 {
+		panic(&Refusal{Word: "bad_value", Offset: 0})
+	}
+	for _, c := range v.Reason {
+		if c < 0x20 || c >= 0x7f && c <= 0x9f {
+			panic(&Refusal{Word: "bad_value", Offset: 0})
+		}
+	}
+	out = append(out, '{')
+	out = append(out, '\n')
+	out = pad(out, depth+1)
+	out = esc(out, "outcome")
+	out = append(out, ':', ' ')
+	out = esc(out, string(v.Outcome))
+	if v.Operation != "" {
+		out = append(out, ',')
+		out = append(out, '\n')
+		out = pad(out, depth+1)
+		out = esc(out, "operation")
+		out = append(out, ':', ' ')
+		out = esc(out, v.Operation)
+	}
+	if v.KeptBytes != 0 {
+		out = append(out, ',')
+		out = append(out, '\n')
+		out = pad(out, depth+1)
+		out = esc(out, "kept_bytes")
+		out = append(out, ':', ' ')
+		out = num(out, v.KeptBytes)
+	}
+	if v.Reason != "" {
+		out = append(out, ',')
+		out = append(out, '\n')
+		out = pad(out, depth+1)
+		out = esc(out, "reason")
+		out = append(out, ':', ' ')
+		out = esc(out, v.Reason)
+	}
+	out = append(out, '\n')
+	out = pad(out, depth)
+	return append(out, '}')
+}
+
+func encDeletePartialResult(out []byte, v *DeletePartialResult, depth int) []byte {
+	if v.Freed < 0 || v.Freed > 9223372036854775807 {
+		panic(&Refusal{Word: "bad_value", Offset: 0})
+	}
+	if n := len(v.Reason); n > 200 {
+		panic(&Refusal{Word: "bad_value", Offset: 0})
+	}
+	for _, c := range v.Reason {
+		if c < 0x20 || c >= 0x7f && c <= 0x9f {
+			panic(&Refusal{Word: "bad_value", Offset: 0})
+		}
+	}
+	out = append(out, '{')
+	out = append(out, '\n')
+	out = pad(out, depth+1)
+	out = esc(out, "outcome")
+	out = append(out, ':', ' ')
+	out = esc(out, string(v.Outcome))
+	if v.Freed != 0 {
+		out = append(out, ',')
+		out = append(out, '\n')
+		out = pad(out, depth+1)
+		out = esc(out, "freed")
+		out = append(out, ':', ' ')
+		out = num(out, v.Freed)
+	}
+	if v.Reason != "" {
+		out = append(out, ',')
+		out = append(out, '\n')
+		out = pad(out, depth+1)
+		out = esc(out, "reason")
+		out = append(out, ':', ' ')
+		out = esc(out, v.Reason)
 	}
 	out = append(out, '\n')
 	out = pad(out, depth)
@@ -1637,6 +1871,46 @@ func encOADownloadOperatorRaiseOperationArguments(out []byte, v *oaDownloadOpera
 	return append(out, '}')
 }
 
+func encOADownloadOperatorRestartOperationArguments(out []byte, v *oaDownloadOperatorRestartOperationArguments, depth int) []byte {
+	if n := len(v.OperationID); n < 1 || n > 256 {
+		panic(&Refusal{Word: "bad_value", Offset: 0})
+	}
+	for _, c := range v.OperationID {
+		if c < 0x20 || c >= 0x7f && c <= 0x9f {
+			panic(&Refusal{Word: "bad_value", Offset: 0})
+		}
+	}
+	out = append(out, '{')
+	out = append(out, '\n')
+	out = pad(out, depth+1)
+	out = esc(out, "operation_id")
+	out = append(out, ':', ' ')
+	out = esc(out, v.OperationID)
+	out = append(out, '\n')
+	out = pad(out, depth)
+	return append(out, '}')
+}
+
+func encOADownloadOperatorDeletePartialArguments(out []byte, v *oaDownloadOperatorDeletePartialArguments, depth int) []byte {
+	if n := len(v.OperationID); n < 1 || n > 256 {
+		panic(&Refusal{Word: "bad_value", Offset: 0})
+	}
+	for _, c := range v.OperationID {
+		if c < 0x20 || c >= 0x7f && c <= 0x9f {
+			panic(&Refusal{Word: "bad_value", Offset: 0})
+		}
+	}
+	out = append(out, '{')
+	out = append(out, '\n')
+	out = pad(out, depth+1)
+	out = esc(out, "operation_id")
+	out = append(out, ':', ' ')
+	out = esc(out, v.OperationID)
+	out = append(out, '\n')
+	out = pad(out, depth)
+	return append(out, '}')
+}
+
 func encOAServiceFrame(out []byte, v *oaServiceFrame, depth int) []byte {
 	out = append(out, '{')
 	out = append(out, '\n')
@@ -1752,6 +2026,30 @@ func encOADownloadOperatorRaiseOperationResult(out []byte, v *oaDownloadOperator
 	out = esc(out, "value")
 	out = append(out, ':', ' ')
 	out = encOAImported4(out, &v.Value, depth+1)
+	out = append(out, '\n')
+	out = pad(out, depth)
+	return append(out, '}')
+}
+
+func encOADownloadOperatorRestartOperationResult(out []byte, v *oaDownloadOperatorRestartOperationResult, depth int) []byte {
+	out = append(out, '{')
+	out = append(out, '\n')
+	out = pad(out, depth+1)
+	out = esc(out, "value")
+	out = append(out, ':', ' ')
+	out = encRestartResult(out, &v.Value, depth+1)
+	out = append(out, '\n')
+	out = pad(out, depth)
+	return append(out, '}')
+}
+
+func encOADownloadOperatorDeletePartialResult(out []byte, v *oaDownloadOperatorDeletePartialResult, depth int) []byte {
+	out = append(out, '{')
+	out = append(out, '\n')
+	out = pad(out, depth+1)
+	out = esc(out, "value")
+	out = append(out, ':', ' ')
+	out = encDeletePartialResult(out, &v.Value, depth+1)
 	out = append(out, '\n')
 	out = pad(out, depth)
 	return append(out, '}')
@@ -2814,6 +3112,26 @@ func (r *reader) decodeDownloadRow() (*DownloadRow, error) {
 					return nil, err
 				}
 				v.Digest = x
+			case "partial_bytes":
+				if seen&1048576 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 1048576
+				x, err := r.integer(-9223372036854775808, 9223372036854775807)
+				if err != nil {
+					return nil, err
+				}
+				v.PartialBytes = x
+			case "source":
+				if seen&2097152 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 2097152
+				x, err := r.str()
+				if err != nil {
+					return nil, err
+				}
+				v.Source = x
 			default:
 				return nil, r.refuse("unknown_field")
 			}
@@ -2879,6 +3197,12 @@ func (r *reader) decodeDownloadRow() (*DownloadRow, error) {
 		if c := v.Digest[i]; !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == ':' || c == '_' || c == '.' || c == '-') {
 			return nil, r.refuse("bad_value")
 		}
+	}
+	if v.PartialBytes < 0 || v.PartialBytes > 9223372036854775807 {
+		return nil, r.refuse("bad_value")
+	}
+	if n := len(v.Source); n > 16 {
+		return nil, r.refuse("bad_value")
 	}
 	if !(v.State).Known() {
 		return nil, r.refuse("bad_enum")
@@ -2984,6 +3308,204 @@ func (r *reader) decodeDownloadPage() (*DownloadPage, error) {
 	}
 	if !(v.Outcome).Known() {
 		return nil, r.refuse("bad_enum")
+	}
+	return v, nil
+}
+
+func (r *reader) decodeRestartResult() (*RestartResult, error) {
+	if r.at() != '{' {
+		return nil, r.refuse("wrong_type")
+	}
+	if err := r.enter(); err != nil {
+		return nil, err
+	}
+	r.pos++
+	v := &RestartResult{}
+	var seen uint32
+	r.ws()
+	if r.at() != '}' {
+		for {
+			r.ws()
+			if r.at() != '"' {
+				return nil, r.refuse("malformed")
+			}
+			key, err := r.str()
+			if err != nil {
+				return nil, err
+			}
+			r.ws()
+			if r.at() != ':' {
+				return nil, r.refuse("malformed")
+			}
+			r.pos++
+			r.ws()
+			switch key {
+			case "outcome":
+				if seen&1 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 1
+				x, err := r.str()
+				if err != nil {
+					return nil, err
+				}
+				v.Outcome = RestartOutcome(x)
+			case "operation":
+				if seen&2 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 2
+				x, err := r.str()
+				if err != nil {
+					return nil, err
+				}
+				v.Operation = x
+			case "kept_bytes":
+				if seen&4 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 4
+				x, err := r.integer(-9223372036854775808, 9223372036854775807)
+				if err != nil {
+					return nil, err
+				}
+				v.KeptBytes = x
+			case "reason":
+				if seen&8 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 8
+				x, err := r.str()
+				if err != nil {
+					return nil, err
+				}
+				v.Reason = x
+			default:
+				return nil, r.refuse("unknown_field")
+			}
+			r.ws()
+			if r.at() != ',' {
+				break
+			}
+			r.pos++
+		}
+	}
+	if r.at() != '}' {
+		return nil, r.refuse("malformed")
+	}
+	r.pos++
+	r.depth--
+	if seen&1 != 1 {
+		return nil, r.refuse("missing_field")
+	}
+	if n := len(v.Operation); n != 0 && (n < 1 || n > 256) {
+		return nil, r.refuse("bad_value")
+	}
+	for _, c := range v.Operation {
+		if c < 0x20 || c >= 0x7f && c <= 0x9f {
+			return nil, r.refuse("bad_value")
+		}
+	}
+	if v.KeptBytes < 0 || v.KeptBytes > 9223372036854775807 {
+		return nil, r.refuse("bad_value")
+	}
+	if n := len(v.Reason); n > 200 {
+		return nil, r.refuse("bad_value")
+	}
+	for _, c := range v.Reason {
+		if c < 0x20 || c >= 0x7f && c <= 0x9f {
+			return nil, r.refuse("bad_value")
+		}
+	}
+	return v, nil
+}
+
+func (r *reader) decodeDeletePartialResult() (*DeletePartialResult, error) {
+	if r.at() != '{' {
+		return nil, r.refuse("wrong_type")
+	}
+	if err := r.enter(); err != nil {
+		return nil, err
+	}
+	r.pos++
+	v := &DeletePartialResult{}
+	var seen uint32
+	r.ws()
+	if r.at() != '}' {
+		for {
+			r.ws()
+			if r.at() != '"' {
+				return nil, r.refuse("malformed")
+			}
+			key, err := r.str()
+			if err != nil {
+				return nil, err
+			}
+			r.ws()
+			if r.at() != ':' {
+				return nil, r.refuse("malformed")
+			}
+			r.pos++
+			r.ws()
+			switch key {
+			case "outcome":
+				if seen&1 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 1
+				x, err := r.str()
+				if err != nil {
+					return nil, err
+				}
+				v.Outcome = DeletePartialOutcome(x)
+			case "freed":
+				if seen&2 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 2
+				x, err := r.integer(-9223372036854775808, 9223372036854775807)
+				if err != nil {
+					return nil, err
+				}
+				v.Freed = x
+			case "reason":
+				if seen&4 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 4
+				x, err := r.str()
+				if err != nil {
+					return nil, err
+				}
+				v.Reason = x
+			default:
+				return nil, r.refuse("unknown_field")
+			}
+			r.ws()
+			if r.at() != ',' {
+				break
+			}
+			r.pos++
+		}
+	}
+	if r.at() != '}' {
+		return nil, r.refuse("malformed")
+	}
+	r.pos++
+	r.depth--
+	if seen&1 != 1 {
+		return nil, r.refuse("missing_field")
+	}
+	if v.Freed < 0 || v.Freed > 9223372036854775807 {
+		return nil, r.refuse("bad_value")
+	}
+	if n := len(v.Reason); n > 200 {
+		return nil, r.refuse("bad_value")
+	}
+	for _, c := range v.Reason {
+		if c < 0x20 || c >= 0x7f && c <= 0x9f {
+			return nil, r.refuse("bad_value")
+		}
 	}
 	return v, nil
 }
@@ -3827,6 +4349,140 @@ func (r *reader) decodeOADownloadOperatorRaiseOperationArguments() (*oaDownloadO
 	return v, nil
 }
 
+func (r *reader) decodeOADownloadOperatorRestartOperationArguments() (*oaDownloadOperatorRestartOperationArguments, error) {
+	if r.at() != '{' {
+		return nil, r.refuse("wrong_type")
+	}
+	if err := r.enter(); err != nil {
+		return nil, err
+	}
+	r.pos++
+	v := &oaDownloadOperatorRestartOperationArguments{}
+	var seen uint32
+	r.ws()
+	if r.at() != '}' {
+		for {
+			r.ws()
+			if r.at() != '"' {
+				return nil, r.refuse("malformed")
+			}
+			key, err := r.str()
+			if err != nil {
+				return nil, err
+			}
+			r.ws()
+			if r.at() != ':' {
+				return nil, r.refuse("malformed")
+			}
+			r.pos++
+			r.ws()
+			switch key {
+			case "operation_id":
+				if seen&1 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 1
+				x, err := r.str()
+				if err != nil {
+					return nil, err
+				}
+				v.OperationID = x
+			default:
+				return nil, r.refuse("unknown_field")
+			}
+			r.ws()
+			if r.at() != ',' {
+				break
+			}
+			r.pos++
+		}
+	}
+	if r.at() != '}' {
+		return nil, r.refuse("malformed")
+	}
+	r.pos++
+	r.depth--
+	if seen&1 != 1 {
+		return nil, r.refuse("missing_field")
+	}
+	if n := len(v.OperationID); n < 1 || n > 256 {
+		return nil, r.refuse("bad_value")
+	}
+	for _, c := range v.OperationID {
+		if c < 0x20 || c >= 0x7f && c <= 0x9f {
+			return nil, r.refuse("bad_value")
+		}
+	}
+	return v, nil
+}
+
+func (r *reader) decodeOADownloadOperatorDeletePartialArguments() (*oaDownloadOperatorDeletePartialArguments, error) {
+	if r.at() != '{' {
+		return nil, r.refuse("wrong_type")
+	}
+	if err := r.enter(); err != nil {
+		return nil, err
+	}
+	r.pos++
+	v := &oaDownloadOperatorDeletePartialArguments{}
+	var seen uint32
+	r.ws()
+	if r.at() != '}' {
+		for {
+			r.ws()
+			if r.at() != '"' {
+				return nil, r.refuse("malformed")
+			}
+			key, err := r.str()
+			if err != nil {
+				return nil, err
+			}
+			r.ws()
+			if r.at() != ':' {
+				return nil, r.refuse("malformed")
+			}
+			r.pos++
+			r.ws()
+			switch key {
+			case "operation_id":
+				if seen&1 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 1
+				x, err := r.str()
+				if err != nil {
+					return nil, err
+				}
+				v.OperationID = x
+			default:
+				return nil, r.refuse("unknown_field")
+			}
+			r.ws()
+			if r.at() != ',' {
+				break
+			}
+			r.pos++
+		}
+	}
+	if r.at() != '}' {
+		return nil, r.refuse("malformed")
+	}
+	r.pos++
+	r.depth--
+	if seen&1 != 1 {
+		return nil, r.refuse("missing_field")
+	}
+	if n := len(v.OperationID); n < 1 || n > 256 {
+		return nil, r.refuse("bad_value")
+	}
+	for _, c := range v.OperationID {
+		if c < 0x20 || c >= 0x7f && c <= 0x9f {
+			return nil, r.refuse("bad_value")
+		}
+	}
+	return v, nil
+}
+
 func (r *reader) decodeOAServiceFrame() (*oaServiceFrame, error) {
 	if r.at() != '{' {
 		return nil, r.refuse("wrong_type")
@@ -4212,6 +4868,124 @@ func (r *reader) decodeOADownloadOperatorRaiseOperationResult() (*oaDownloadOper
 	return v, nil
 }
 
+func (r *reader) decodeOADownloadOperatorRestartOperationResult() (*oaDownloadOperatorRestartOperationResult, error) {
+	if r.at() != '{' {
+		return nil, r.refuse("wrong_type")
+	}
+	if err := r.enter(); err != nil {
+		return nil, err
+	}
+	r.pos++
+	v := &oaDownloadOperatorRestartOperationResult{}
+	var seen uint32
+	r.ws()
+	if r.at() != '}' {
+		for {
+			r.ws()
+			if r.at() != '"' {
+				return nil, r.refuse("malformed")
+			}
+			key, err := r.str()
+			if err != nil {
+				return nil, err
+			}
+			r.ws()
+			if r.at() != ':' {
+				return nil, r.refuse("malformed")
+			}
+			r.pos++
+			r.ws()
+			switch key {
+			case "value":
+				if seen&1 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 1
+				x, err := r.decodeRestartResult()
+				if err != nil {
+					return nil, err
+				}
+				v.Value = *x
+			default:
+				return nil, r.refuse("unknown_field")
+			}
+			r.ws()
+			if r.at() != ',' {
+				break
+			}
+			r.pos++
+		}
+	}
+	if r.at() != '}' {
+		return nil, r.refuse("malformed")
+	}
+	r.pos++
+	r.depth--
+	if seen&1 != 1 {
+		return nil, r.refuse("missing_field")
+	}
+	return v, nil
+}
+
+func (r *reader) decodeOADownloadOperatorDeletePartialResult() (*oaDownloadOperatorDeletePartialResult, error) {
+	if r.at() != '{' {
+		return nil, r.refuse("wrong_type")
+	}
+	if err := r.enter(); err != nil {
+		return nil, err
+	}
+	r.pos++
+	v := &oaDownloadOperatorDeletePartialResult{}
+	var seen uint32
+	r.ws()
+	if r.at() != '}' {
+		for {
+			r.ws()
+			if r.at() != '"' {
+				return nil, r.refuse("malformed")
+			}
+			key, err := r.str()
+			if err != nil {
+				return nil, err
+			}
+			r.ws()
+			if r.at() != ':' {
+				return nil, r.refuse("malformed")
+			}
+			r.pos++
+			r.ws()
+			switch key {
+			case "value":
+				if seen&1 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 1
+				x, err := r.decodeDeletePartialResult()
+				if err != nil {
+					return nil, err
+				}
+				v.Value = *x
+			default:
+				return nil, r.refuse("unknown_field")
+			}
+			r.ws()
+			if r.at() != ',' {
+				break
+			}
+			r.pos++
+		}
+	}
+	if r.at() != '}' {
+		return nil, r.refuse("malformed")
+	}
+	r.pos++
+	r.depth--
+	if seen&1 != 1 {
+		return nil, r.refuse("missing_field")
+	}
+	return v, nil
+}
+
 func Decode(in []byte) (*DownloadPage, error) {
 	r := &reader{buf: in}
 	r.ws()
@@ -4254,6 +5028,20 @@ func ToJSON(v any) (out []byte, err error) {
 			return nil, &Refusal{Word: "wrong_type"}
 		}
 		return encDownloadPage(nil, v, 0), nil
+	case RestartResult:
+		return encRestartResult(nil, &v, 0), nil
+	case *RestartResult:
+		if v == nil {
+			return nil, &Refusal{Word: "wrong_type"}
+		}
+		return encRestartResult(nil, v, 0), nil
+	case DeletePartialResult:
+		return encDeletePartialResult(nil, &v, 0), nil
+	case *DeletePartialResult:
+		if v == nil {
+			return nil, &Refusal{Word: "wrong_type"}
+		}
+		return encDeletePartialResult(nil, v, 0), nil
 	case EndpointRefusalDetail:
 		return encEndpointRefusalDetail(nil, &v, 0), nil
 	case *EndpointRefusalDetail:
@@ -4318,6 +5106,34 @@ func FromJSON(data []byte, v any) error {
 			return &Refusal{Word: "wrong_type"}
 		}
 		x, err := r.decodeDownloadPage()
+		if err != nil {
+			return err
+		}
+		r.ws()
+		if r.pos < len(r.buf) {
+			return r.refuse("trailing_bytes")
+		}
+		*p = *x
+		return nil
+	case *RestartResult:
+		if p == nil {
+			return &Refusal{Word: "wrong_type"}
+		}
+		x, err := r.decodeRestartResult()
+		if err != nil {
+			return err
+		}
+		r.ws()
+		if r.pos < len(r.buf) {
+			return r.refuse("trailing_bytes")
+		}
+		*p = *x
+		return nil
+	case *DeletePartialResult:
+		if p == nil {
+			return &Refusal{Word: "wrong_type"}
+		}
+		x, err := r.decodeDeletePartialResult()
 		if err != nil {
 			return err
 		}
@@ -4993,6 +5809,8 @@ func (c contextTransport) WriteFrame(frame []byte) error {
 type DownloadOperator interface {
 	ListDownloads(cursor string, limit int64) (DownloadPage, error)
 	RaiseOperation(operationID string) (oaImported4, error)
+	RestartOperation(operationID string) (RestartResult, error)
+	DeletePartial(operationID string) (DeletePartialResult, error)
 }
 type DownloadOperatorTransport interface {
 	FrameExchanger
@@ -5037,6 +5855,10 @@ func (d *DownloadOperatorDispatcher) RemoteMethodProfile(contract, method string
 	case "ListDownloads":
 		return "local", true
 	case "RaiseOperation":
+		return "local", true
+	case "RestartOperation":
+		return "local", true
+	case "DeletePartial":
 		return "local", true
 	}
 	return "local", false
@@ -5125,6 +5947,90 @@ func (c *DownloadOperatorClient) RaiseOperation(operationID string) (result oaIm
 	result = decoded.Value
 	return
 }
+func (c *DownloadOperatorClient) RestartOperation(operationID string) (result RestartResult, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			if e, ok := p.(*Refusal); ok {
+				err = e
+			} else {
+				panic(p)
+			}
+		}
+	}()
+	args := oaDownloadOperatorRestartOperationArguments{OperationID: operationID}
+	v := oaServiceFrame{Version: 1, Service: "abstraction.download/operator@1", Method: "RestartOperation", Arguments: Raw(encOADownloadOperatorRestartOperationArguments(nil, &args, 1))}
+	frame := encOAServiceFrame(nil, &v, 0)
+	if _, err = servicePayload(frame); err != nil {
+		return
+	}
+	var response []byte
+	response, err = exchangeTimed(c.transport, frame, v)
+	if err != nil {
+		return
+	}
+	var payload Raw
+	payload, err = serviceResponse(response, v.Service, v.Method)
+	if err != nil {
+		return
+	}
+	r := &reader{buf: []byte(payload), depth: 1}
+	r.ws()
+	var decoded *oaDownloadOperatorRestartOperationResult
+	decoded, err = r.decodeOADownloadOperatorRestartOperationResult()
+	if err != nil {
+		return
+	}
+	_ = decoded
+	r.ws()
+	if r.pos != len(r.buf) {
+		err = r.refuse("trailing_bytes")
+		return
+	}
+	result = decoded.Value
+	return
+}
+func (c *DownloadOperatorClient) DeletePartial(operationID string) (result DeletePartialResult, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			if e, ok := p.(*Refusal); ok {
+				err = e
+			} else {
+				panic(p)
+			}
+		}
+	}()
+	args := oaDownloadOperatorDeletePartialArguments{OperationID: operationID}
+	v := oaServiceFrame{Version: 1, Service: "abstraction.download/operator@1", Method: "DeletePartial", Arguments: Raw(encOADownloadOperatorDeletePartialArguments(nil, &args, 1))}
+	frame := encOAServiceFrame(nil, &v, 0)
+	if _, err = servicePayload(frame); err != nil {
+		return
+	}
+	var response []byte
+	response, err = exchangeTimed(c.transport, frame, v)
+	if err != nil {
+		return
+	}
+	var payload Raw
+	payload, err = serviceResponse(response, v.Service, v.Method)
+	if err != nil {
+		return
+	}
+	r := &reader{buf: []byte(payload), depth: 1}
+	r.ws()
+	var decoded *oaDownloadOperatorDeletePartialResult
+	decoded, err = r.decodeOADownloadOperatorDeletePartialResult()
+	if err != nil {
+		return
+	}
+	_ = decoded
+	r.ws()
+	if r.pos != len(r.buf) {
+		err = r.refuse("trailing_bytes")
+		return
+	}
+	result = decoded.Value
+	return
+}
 
 // DescribeService is this dispatcher's service as abstraction.facade/endpoint@1 Describe lists it:
 // ready unless its handler implements Ready() (bool, string) and reports otherwise.
@@ -5156,7 +6062,7 @@ func (d *DownloadOperatorDispatcher) ServiceContract() string {
 
 // DescribeServiceDefinitionHash is gen --hash over the canonical service definition.
 func (d *DownloadOperatorDispatcher) DescribeServiceDefinitionHash() string {
-	return "sha256:df3423f418a6f39eb5448c92fae2d98095d3adab02a94242c0e3c2eafb8f5c2f"
+	return "sha256:c53f20b5af99242721c65a863657998676c46a6eaf30b9762d3cb1fe9bdeaef8"
 }
 func (d *DownloadOperatorDispatcher) WriteFrame(frame []byte) error {
 	v, err := servicePayload(frame)
@@ -5170,6 +6076,10 @@ func (d *DownloadOperatorDispatcher) WriteFrame(frame []byte) error {
 	case "ListDownloads":
 		return DispatchError("wrong_mode")
 	case "RaiseOperation":
+		return DispatchError("wrong_mode")
+	case "RestartOperation":
+		return DispatchError("wrong_mode")
+	case "DeletePartial":
 		return DispatchError("wrong_mode")
 	default:
 		return DispatchError("unknown_method")
@@ -5228,6 +6138,36 @@ func (d *DownloadOperatorDispatcher) ExchangeFrameContext(ctx context.Context, f
 		h, done := d.handler(ctx, v)
 		defer done()
 		payload, err := d.invokeRaiseOperation(h, args)
+		return serviceReply(v, payload, err)
+	case "RestartOperation":
+		r := &reader{buf: []byte(v.Arguments), depth: 1}
+		r.ws()
+		args, err := r.decodeOADownloadOperatorRestartOperationArguments()
+		if err != nil {
+			return serviceReply(v, "", err)
+		}
+		r.ws()
+		if r.pos != len(r.buf) {
+			return serviceReply(v, "", r.refuse("trailing_bytes"))
+		}
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeRestartOperation(h, args)
+		return serviceReply(v, payload, err)
+	case "DeletePartial":
+		r := &reader{buf: []byte(v.Arguments), depth: 1}
+		r.ws()
+		args, err := r.decodeOADownloadOperatorDeletePartialArguments()
+		if err != nil {
+			return serviceReply(v, "", err)
+		}
+		r.ws()
+		if r.pos != len(r.buf) {
+			return serviceReply(v, "", r.refuse("trailing_bytes"))
+		}
+		h, done := d.handler(ctx, v)
+		defer done()
+		payload, err := d.invokeDeletePartial(h, args)
 		return serviceReply(v, payload, err)
 	default:
 		return serviceReply(v, "", DispatchError("unknown_method"))
@@ -5299,6 +6239,72 @@ func (d *DownloadOperatorDispatcher) invokeRaiseOperation(h DownloadOperator, ar
 	}
 	return
 }
+func (d *DownloadOperatorDispatcher) invokeRestartOperation(h DownloadOperator, args *oaDownloadOperatorRestartOperationArguments) (payload Raw, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			payload = ""
+			if _, ok := p.(*Refusal); ok {
+				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
+			} else {
+				handlerPanic("abstraction.download/operator@1", "RestartOperation", p)
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
+			}
+		}
+	}()
+	var result RestartResult
+	result, err = h.RestartOperation(args.OperationID)
+	if err != nil {
+		return
+	}
+	value := oaDownloadOperatorRestartOperationResult{Value: result}
+	payload = Raw(encOADownloadOperatorRestartOperationResult(nil, &value, 1))
+	r := &reader{buf: []byte(payload), depth: 1}
+	r.ws()
+	if _, e := r.decodeOADownloadOperatorRestartOperationResult(); e != nil {
+		payload = ""
+		err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
+		return
+	}
+	r.ws()
+	if r.pos != len(r.buf) {
+		payload = ""
+		err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
+	}
+	return
+}
+func (d *DownloadOperatorDispatcher) invokeDeletePartial(h DownloadOperator, args *oaDownloadOperatorDeletePartialArguments) (payload Raw, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			payload = ""
+			if _, ok := p.(*Refusal); ok {
+				err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
+			} else {
+				handlerPanic("abstraction.download/operator@1", "DeletePartial", p)
+				err = &ServiceError{Code: ServiceErrorCodeInternal, Message: "handler failed"}
+			}
+		}
+	}()
+	var result DeletePartialResult
+	result, err = h.DeletePartial(args.OperationID)
+	if err != nil {
+		return
+	}
+	value := oaDownloadOperatorDeletePartialResult{Value: result}
+	payload = Raw(encOADownloadOperatorDeletePartialResult(nil, &value, 1))
+	r := &reader{buf: []byte(payload), depth: 1}
+	r.ws()
+	if _, e := r.decodeOADownloadOperatorDeletePartialResult(); e != nil {
+		payload = ""
+		err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
+		return
+	}
+	r.ws()
+	if r.pos != len(r.buf) {
+		payload = ""
+		err = &ServiceError{Code: ServiceErrorCodeInvalidResult}
+	}
+	return
+}
 
 func encOAImported1(out []byte,v *oaImported1,depth int)(result []byte){defer func(){if p:=recover();p!=nil{if e,ok:=p.(*oa_dependency_acceptance.Refusal);ok{panic(&Refusal{Word:e.Word,Offset:e.Offset})};panic(p)}}();return append(out,oa_dependency_acceptance.EncodeWorkProgressAt(v,depth)...)}
 func(r *reader)decodeOAImported1()(*oaImported1,error){v,n,e:=oa_dependency_acceptance.DecodeWorkProgressAt(r.buf[r.pos:],r.depth,r.depthLimit());if x,ok:=e.(*oa_dependency_acceptance.Refusal);ok{e=&Refusal{Word:x.Word,Offset:r.pos+x.Offset}};r.pos+=n;return v,e}
@@ -5318,3 +6324,13 @@ func DecodeDownloadPageAt(in []byte,depth,limit int)(*DownloadPage,int,error){r:
 func EncodeDownloadPageAt(v *DownloadPage,depth int)[]byte{if depth<0||depth>=64{panic(&Refusal{Word:"depth_exceeded"})};out:=encDownloadPage(nil,v,depth);if _,_,e:=DecodeDownloadPageAt(out,depth,64);e!=nil{panic(e)};return out}
 func EncodeDownloadPage(v *DownloadPage)[]byte{return append(EncodeDownloadPageAt(v,0),"\n"...)}
 func DecodeDownloadPage(in []byte)(*DownloadPage,error){v,n,e:=DecodeDownloadPageAt(in,0,64);if e!=nil{return nil,e};r:=&reader{buf:in,pos:n};r.ws();if r.pos!=len(in){return nil,r.refuse("trailing_bytes")};return v,nil}
+
+func DecodeRestartResultAt(in []byte,depth,limit int)(*RestartResult,int,error){r:=&reader{buf:in,depth:depth,limit:limit};if depth<0||limit<1{return nil,0,r.refuse("depth_exceeded")};r.ws();v,e:=r.decodeRestartResult();return v,r.pos,e}
+func EncodeRestartResultAt(v *RestartResult,depth int)[]byte{if depth<0||depth>=64{panic(&Refusal{Word:"depth_exceeded"})};out:=encRestartResult(nil,v,depth);if _,_,e:=DecodeRestartResultAt(out,depth,64);e!=nil{panic(e)};return out}
+func EncodeRestartResult(v *RestartResult)[]byte{return append(EncodeRestartResultAt(v,0),"\n"...)}
+func DecodeRestartResult(in []byte)(*RestartResult,error){v,n,e:=DecodeRestartResultAt(in,0,64);if e!=nil{return nil,e};r:=&reader{buf:in,pos:n};r.ws();if r.pos!=len(in){return nil,r.refuse("trailing_bytes")};return v,nil}
+
+func DecodeDeletePartialResultAt(in []byte,depth,limit int)(*DeletePartialResult,int,error){r:=&reader{buf:in,depth:depth,limit:limit};if depth<0||limit<1{return nil,0,r.refuse("depth_exceeded")};r.ws();v,e:=r.decodeDeletePartialResult();return v,r.pos,e}
+func EncodeDeletePartialResultAt(v *DeletePartialResult,depth int)[]byte{if depth<0||depth>=64{panic(&Refusal{Word:"depth_exceeded"})};out:=encDeletePartialResult(nil,v,depth);if _,_,e:=DecodeDeletePartialResultAt(out,depth,64);e!=nil{panic(e)};return out}
+func EncodeDeletePartialResult(v *DeletePartialResult)[]byte{return append(EncodeDeletePartialResultAt(v,0),"\n"...)}
+func DecodeDeletePartialResult(in []byte)(*DeletePartialResult,error){v,n,e:=DecodeDeletePartialResultAt(in,0,64);if e!=nil{return nil,e};r:=&reader{buf:in,pos:n};r.ws();if r.pos!=len(in){return nil,r.refuse("trailing_bytes")};return v,nil}

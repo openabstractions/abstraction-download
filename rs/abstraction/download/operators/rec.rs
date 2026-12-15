@@ -65,6 +65,39 @@ fn enc_list<T>(out: &mut ::std::vec::Vec<u8>, v: &[T], depth: i32, enc: fn(&mut 
     out.push(b']');
 }
 
+/// Names of the open vocabulary RestartOutcome. A reader keeps a name it has never heard
+/// of, so fields carry `String` and a match needs an arm for the rest.
+pub mod restart_outcome {
+    pub const RESTARTED: &str = "restarted";
+    pub const UNFINISHED: &str = "unfinished";
+    pub const COMPLETE: &str = "complete";
+    pub const UNSUPPORTED: &str = "unsupported";
+    pub const INVALID: &str = "invalid";
+    pub const UNKNOWN: &str = "unknown";
+    pub const FORBIDDEN: &str = "forbidden";
+    pub const UNAVAILABLE: &str = "unavailable";
+    pub const APP_REMOVED: &str = "app_removed";
+    pub const NOT_PERMITTED: &str = "not_permitted";
+    /// Every name this definition declares, in declaration order.
+    pub const ALL: [&str; 10] = [RESTARTED, UNFINISHED, COMPLETE, UNSUPPORTED, INVALID, UNKNOWN, FORBIDDEN, UNAVAILABLE, APP_REMOVED, NOT_PERMITTED];
+}
+
+/// Names of the open vocabulary DeletePartialOutcome. A reader keeps a name it has never heard
+/// of, so fields carry `String` and a match needs an arm for the rest.
+pub mod delete_partial_outcome {
+    pub const DELETED: &str = "deleted";
+    pub const NOTHING_KEPT: &str = "nothing_kept";
+    pub const UNFINISHED: &str = "unfinished";
+    pub const IN_USE: &str = "in_use";
+    pub const UNSUPPORTED: &str = "unsupported";
+    pub const INVALID: &str = "invalid";
+    pub const UNKNOWN: &str = "unknown";
+    pub const FORBIDDEN: &str = "forbidden";
+    pub const UNAVAILABLE: &str = "unavailable";
+    /// Every name this definition declares, in declaration order.
+    pub const ALL: [&str; 9] = [DELETED, NOTHING_KEPT, UNFINISHED, IN_USE, UNSUPPORTED, INVALID, UNKNOWN, FORBIDDEN, UNAVAILABLE];
+}
+
 /// Names of the open vocabulary ServiceErrorCode. A reader keeps a name it has never heard
 /// of, so fields carry `String` and a match needs an arm for the rest.
 pub mod service_error_code {
@@ -79,9 +112,11 @@ pub mod service_error_code {
     pub const ALL: [&str; 7] = [HANDLER_ERROR, INVALID_RESULT, UNKNOWN_VERSION, UNKNOWN_SERVICE, UNKNOWN_METHOD, WRONG_MODE, INTERNAL];
 }
 
-pub const RESOURCE_ACTIONS: [&str; 2] = ["abstraction.download/operator.read", "abstraction.download/schedule.raise"];
+pub const RESOURCE_ACTIONS: [&str; 4] = ["abstraction.download/operator.read", "abstraction.download/schedule.raise", "abstraction.download/operation.restart", "abstraction.download/partial.delete"];
 
-pub const RAISE_EXTENSIONS: [&str; 1] = ["abstraction.download/raised@1"];
+pub const RAISE_EXTENSIONS: [&str; 2] = ["abstraction.download/raised@1", "abstraction.download/restarted@1"];
+
+pub const SOURCE_WORDS: [&str; 4] = ["archive", "this_pc", "internet", "mixed"];
 
 pub const REFUSAL_RULES: [&str; 6] = ["scheme", "credential", "redirect", "address", "local_network", "refused_host"];
 
@@ -98,7 +133,9 @@ pub const REFUSAL_RULES: [&str; 6] = ["scheme", "credential", "redirect", "addre
 /// and reason its plain words (DL-O4). Refusal is the egress rule from
 /// refusal_rules that failed the unit. Updated_at is when the unit last
 /// changed: for a unit that ended, when it ended. Digest names the content of a
-/// unit that holds one completed download. A row carries no host, locator,
+/// unit that holds one completed download. Partial_bytes sums the bytes its
+/// ended downloads keep in OA's work folder, and source is a source_words word
+/// for where its bytes came from (DL-O6). A row carries no host, locator,
 /// credential name, path, subject or account.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DownloadRow {
@@ -122,6 +159,8 @@ pub struct DownloadRow {
     pub refusal: ::std::string::String,
     pub updated_at: ::std::string::String,
     pub digest: ::std::string::String,
+    pub partial_bytes: i64,
+    pub source: ::std::string::String,
 }
 
 /// Rows of every caller scope's units that hold a download, each once at its
@@ -137,6 +176,35 @@ pub struct DownloadPage {
     pub complete: bool,
 }
 
+/// restarted carries the successor's head operation id and the bytes it
+/// continues from. app_removed means the application that asked for the
+/// download was removed, and its work starts no more. not_permitted means the
+/// application's permission to download is off; reason says which permission
+/// and where the person turns it on. reason is display-grade text, never a
+/// path. unfinished means a download in the unit has not ended: resume or raise
+/// it instead. complete means every download in the unit was delivered.
+/// unsupported means the unit holds no download.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RestartResult {
+    pub outcome: ::std::string::String,
+    pub operation: ::std::string::String,
+    pub kept_bytes: i64,
+    pub reason: ::std::string::String,
+}
+
+/// deleted carries the bytes removed. reason is display-grade text, never a
+/// path: on forbidden it names where the person can act. nothing_kept means the
+/// unit's ended downloads keep no bytes in OA's work folder. unfinished means a
+/// download in the unit has not ended: cancel it first. in_use means a live
+/// download is reading those bytes (DL-R28) or the archive writer is copying
+/// them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeletePartialResult {
+    pub outcome: ::std::string::String,
+    pub freed: i64,
+    pub reason: ::std::string::String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct OADownloadOperatorListDownloadsArguments {
     cursor: ::std::string::String,
@@ -145,6 +213,16 @@ struct OADownloadOperatorListDownloadsArguments {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct OADownloadOperatorRaiseOperationArguments {
+    operation_id: ::std::string::String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct OADownloadOperatorRestartOperationArguments {
+    operation_id: ::std::string::String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct OADownloadOperatorDeletePartialArguments {
     operation_id: ::std::string::String,
 }
 
@@ -182,6 +260,16 @@ struct OADownloadOperatorRaiseOperationResult {
     value: OAImported4,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct OADownloadOperatorRestartOperationResult {
+    value: RestartResult,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct OADownloadOperatorDeletePartialResult {
+    value: DeletePartialResult,
+}
+
 fn enc_download_row(out: &mut ::std::vec::Vec<u8>, v: &DownloadRow, depth: i32) {
     let n = v.head.len();
     if !(1..=256).contains(&n) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
@@ -205,6 +293,9 @@ fn enc_download_row(out: &mut ::std::vec::Vec<u8>, v: &DownloadRow, depth: i32) 
     let n = v.digest.len();
     if n > 135 { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
     if !v.digest.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b':' || c == b'_' || c == b'.' || c == b'-') { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    if !(0..=9223372036854775807).contains(&v.partial_bytes) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    let n = v.source.len();
+    if n > 16 { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
     out.push(b'{');
     out.push(b'\n');
     pad(out, depth + 1);
@@ -343,6 +434,22 @@ fn enc_download_row(out: &mut ::std::vec::Vec<u8>, v: &DownloadRow, depth: i32) 
         out.extend_from_slice(b": ");
         esc(out, &v.digest);
     }
+    if v.partial_bytes != 0 {
+        out.push(b',');
+        out.push(b'\n');
+        pad(out, depth + 1);
+        esc(out, "partial_bytes");
+        out.extend_from_slice(b": ");
+        num(out, v.partial_bytes);
+    }
+    if !v.source.is_empty() {
+        out.push(b',');
+        out.push(b'\n');
+        pad(out, depth + 1);
+        esc(out, "source");
+        out.extend_from_slice(b": ");
+        esc(out, &v.source);
+    }
     out.push(b'\n');
     pad(out, depth);
     out.push(b'}');
@@ -382,6 +489,81 @@ fn enc_download_page(out: &mut ::std::vec::Vec<u8>, v: &DownloadPage, depth: i32
     out.push(b'}');
 }
 
+fn enc_restart_result(out: &mut ::std::vec::Vec<u8>, v: &RestartResult, depth: i32) {
+    let n = v.operation.len();
+    if n != 0 && !(1..=256).contains(&n) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    if v.operation.chars().any(char::is_control) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    if !(0..=9223372036854775807).contains(&v.kept_bytes) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    let n = v.reason.len();
+    if n > 200 { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    if v.reason.chars().any(char::is_control) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    out.push(b'{');
+    out.push(b'\n');
+    pad(out, depth + 1);
+    esc(out, "outcome");
+    out.extend_from_slice(b": ");
+    esc(out, &v.outcome);
+    if !v.operation.is_empty() {
+        out.push(b',');
+        out.push(b'\n');
+        pad(out, depth + 1);
+        esc(out, "operation");
+        out.extend_from_slice(b": ");
+        esc(out, &v.operation);
+    }
+    if v.kept_bytes != 0 {
+        out.push(b',');
+        out.push(b'\n');
+        pad(out, depth + 1);
+        esc(out, "kept_bytes");
+        out.extend_from_slice(b": ");
+        num(out, v.kept_bytes);
+    }
+    if !v.reason.is_empty() {
+        out.push(b',');
+        out.push(b'\n');
+        pad(out, depth + 1);
+        esc(out, "reason");
+        out.extend_from_slice(b": ");
+        esc(out, &v.reason);
+    }
+    out.push(b'\n');
+    pad(out, depth);
+    out.push(b'}');
+}
+
+fn enc_delete_partial_result(out: &mut ::std::vec::Vec<u8>, v: &DeletePartialResult, depth: i32) {
+    if !(0..=9223372036854775807).contains(&v.freed) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    let n = v.reason.len();
+    if n > 200 { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    if v.reason.chars().any(char::is_control) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    out.push(b'{');
+    out.push(b'\n');
+    pad(out, depth + 1);
+    esc(out, "outcome");
+    out.extend_from_slice(b": ");
+    esc(out, &v.outcome);
+    if v.freed != 0 {
+        out.push(b',');
+        out.push(b'\n');
+        pad(out, depth + 1);
+        esc(out, "freed");
+        out.extend_from_slice(b": ");
+        num(out, v.freed);
+    }
+    if !v.reason.is_empty() {
+        out.push(b',');
+        out.push(b'\n');
+        pad(out, depth + 1);
+        esc(out, "reason");
+        out.extend_from_slice(b": ");
+        esc(out, &v.reason);
+    }
+    out.push(b'\n');
+    pad(out, depth);
+    out.push(b'}');
+}
+
 fn enc_oa_download_operator_list_downloads_arguments(out: &mut ::std::vec::Vec<u8>, v: &OADownloadOperatorListDownloadsArguments, depth: i32) {
     let n = v.cursor.len();
     if n > 128 { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
@@ -403,6 +585,36 @@ fn enc_oa_download_operator_list_downloads_arguments(out: &mut ::std::vec::Vec<u
 }
 
 fn enc_oa_download_operator_raise_operation_arguments(out: &mut ::std::vec::Vec<u8>, v: &OADownloadOperatorRaiseOperationArguments, depth: i32) {
+    let n = v.operation_id.len();
+    if !(1..=256).contains(&n) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    if v.operation_id.chars().any(char::is_control) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    out.push(b'{');
+    out.push(b'\n');
+    pad(out, depth + 1);
+    esc(out, "operation_id");
+    out.extend_from_slice(b": ");
+    esc(out, &v.operation_id);
+    out.push(b'\n');
+    pad(out, depth);
+    out.push(b'}');
+}
+
+fn enc_oa_download_operator_restart_operation_arguments(out: &mut ::std::vec::Vec<u8>, v: &OADownloadOperatorRestartOperationArguments, depth: i32) {
+    let n = v.operation_id.len();
+    if !(1..=256).contains(&n) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    if v.operation_id.chars().any(char::is_control) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    out.push(b'{');
+    out.push(b'\n');
+    pad(out, depth + 1);
+    esc(out, "operation_id");
+    out.extend_from_slice(b": ");
+    esc(out, &v.operation_id);
+    out.push(b'\n');
+    pad(out, depth);
+    out.push(b'}');
+}
+
+fn enc_oa_download_operator_delete_partial_arguments(out: &mut ::std::vec::Vec<u8>, v: &OADownloadOperatorDeletePartialArguments, depth: i32) {
     let n = v.operation_id.len();
     if !(1..=256).contains(&n) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
     if v.operation_id.chars().any(char::is_control) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
@@ -947,6 +1159,8 @@ fn decode_download_row(r: &mut Reader) -> ::std::result::Result<DownloadRow, Ref
     let mut field_refusal: ::std::string::String = ::std::default::Default::default();
     let mut field_updated_at: ::std::string::String = ::std::default::Default::default();
     let mut field_digest: ::std::string::String = ::std::default::Default::default();
+    let mut field_partial_bytes: i64 = ::std::default::Default::default();
+    let mut field_source: ::std::string::String = ::std::default::Default::default();
     let mut seen: u32 = 0;
     r.skip_ws();
     if r.at() != b'}' {
@@ -1103,6 +1317,20 @@ fn decode_download_row(r: &mut Reader) -> ::std::result::Result<DownloadRow, Ref
                     seen |= 524288;
                     field_digest = r.string()?;
                 }
+                "partial_bytes" => {
+                    if seen & 1048576 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 1048576;
+                    field_partial_bytes = r.integer(i64::MIN, i64::MAX)?;
+                }
+                "source" => {
+                    if seen & 2097152 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 2097152;
+                    field_source = r.string()?;
+                }
                 _ => {
                     return r.refuse("unknown_field");
                 }
@@ -1144,6 +1372,9 @@ fn decode_download_row(r: &mut Reader) -> ::std::result::Result<DownloadRow, Ref
     let n = field_digest.len();
     if n > 135 { return r.refuse("bad_value"); }
     if !field_digest.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b':' || c == b'_' || c == b'.' || c == b'-') { return r.refuse("bad_value"); }
+    if !(0..=9223372036854775807).contains(&field_partial_bytes) { return r.refuse("bad_value"); }
+    let n = field_source.len();
+    if n > 16 { return r.refuse("bad_value"); }
     let Some(field_state) = field_state.as_deref().and_then(OaImported0::from_wire) else {
         return r.refuse("bad_enum");
     };
@@ -1168,6 +1399,8 @@ fn decode_download_row(r: &mut Reader) -> ::std::result::Result<DownloadRow, Ref
         refusal: field_refusal,
         updated_at: field_updated_at,
         digest: field_digest,
+        partial_bytes: field_partial_bytes,
+        source: field_source,
     })
 }
 
@@ -1256,6 +1489,170 @@ fn decode_download_page(r: &mut Reader) -> ::std::result::Result<DownloadPage, R
         rows: field_rows,
         next: field_next,
         complete: field_complete,
+    })
+}
+
+fn decode_restart_result(r: &mut Reader) -> ::std::result::Result<RestartResult, Refusal> {
+    if r.at() != b'{' {
+        return r.refuse("wrong_type");
+    }
+    r.enter()?;
+    r.pos += 1;
+    let mut field_outcome: ::std::string::String = ::std::default::Default::default();
+    let mut field_operation: ::std::string::String = ::std::default::Default::default();
+    let mut field_kept_bytes: i64 = ::std::default::Default::default();
+    let mut field_reason: ::std::string::String = ::std::default::Default::default();
+    let mut seen: u32 = 0;
+    r.skip_ws();
+    if r.at() != b'}' {
+        loop {
+            r.skip_ws();
+            if r.at() != b'"' {
+                return r.refuse("malformed");
+            }
+            let key = r.string()?;
+            r.skip_ws();
+            if r.at() != b':' {
+                return r.refuse("malformed");
+            }
+            r.pos += 1;
+            r.skip_ws();
+            match key.as_str() {
+                "outcome" => {
+                    if seen & 1 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 1;
+                    field_outcome = r.string()?;
+                }
+                "operation" => {
+                    if seen & 2 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 2;
+                    field_operation = r.string()?;
+                }
+                "kept_bytes" => {
+                    if seen & 4 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 4;
+                    field_kept_bytes = r.integer(i64::MIN, i64::MAX)?;
+                }
+                "reason" => {
+                    if seen & 8 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 8;
+                    field_reason = r.string()?;
+                }
+                _ => {
+                    return r.refuse("unknown_field");
+                }
+            }
+            r.skip_ws();
+            if r.at() != b',' {
+                break;
+            }
+            r.pos += 1;
+        }
+    }
+    if r.at() != b'}' {
+        return r.refuse("malformed");
+    }
+    r.pos += 1;
+    r.depth -= 1;
+    if seen & 1 != 1 {
+        return r.refuse("missing_field");
+    }
+    let n = field_operation.len();
+    if n != 0 && !(1..=256).contains(&n) { return r.refuse("bad_value"); }
+    if field_operation.chars().any(char::is_control) { return r.refuse("bad_value"); }
+    if !(0..=9223372036854775807).contains(&field_kept_bytes) { return r.refuse("bad_value"); }
+    let n = field_reason.len();
+    if n > 200 { return r.refuse("bad_value"); }
+    if field_reason.chars().any(char::is_control) { return r.refuse("bad_value"); }
+    Ok(RestartResult {
+        outcome: field_outcome,
+        operation: field_operation,
+        kept_bytes: field_kept_bytes,
+        reason: field_reason,
+    })
+}
+
+fn decode_delete_partial_result(r: &mut Reader) -> ::std::result::Result<DeletePartialResult, Refusal> {
+    if r.at() != b'{' {
+        return r.refuse("wrong_type");
+    }
+    r.enter()?;
+    r.pos += 1;
+    let mut field_outcome: ::std::string::String = ::std::default::Default::default();
+    let mut field_freed: i64 = ::std::default::Default::default();
+    let mut field_reason: ::std::string::String = ::std::default::Default::default();
+    let mut seen: u32 = 0;
+    r.skip_ws();
+    if r.at() != b'}' {
+        loop {
+            r.skip_ws();
+            if r.at() != b'"' {
+                return r.refuse("malformed");
+            }
+            let key = r.string()?;
+            r.skip_ws();
+            if r.at() != b':' {
+                return r.refuse("malformed");
+            }
+            r.pos += 1;
+            r.skip_ws();
+            match key.as_str() {
+                "outcome" => {
+                    if seen & 1 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 1;
+                    field_outcome = r.string()?;
+                }
+                "freed" => {
+                    if seen & 2 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 2;
+                    field_freed = r.integer(i64::MIN, i64::MAX)?;
+                }
+                "reason" => {
+                    if seen & 4 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 4;
+                    field_reason = r.string()?;
+                }
+                _ => {
+                    return r.refuse("unknown_field");
+                }
+            }
+            r.skip_ws();
+            if r.at() != b',' {
+                break;
+            }
+            r.pos += 1;
+        }
+    }
+    if r.at() != b'}' {
+        return r.refuse("malformed");
+    }
+    r.pos += 1;
+    r.depth -= 1;
+    if seen & 1 != 1 {
+        return r.refuse("missing_field");
+    }
+    if !(0..=9223372036854775807).contains(&field_freed) { return r.refuse("bad_value"); }
+    let n = field_reason.len();
+    if n > 200 { return r.refuse("bad_value"); }
+    if field_reason.chars().any(char::is_control) { return r.refuse("bad_value"); }
+    Ok(DeletePartialResult {
+        outcome: field_outcome,
+        freed: field_freed,
+        reason: field_reason,
     })
 }
 
@@ -1377,6 +1774,120 @@ fn decode_oa_download_operator_raise_operation_arguments(r: &mut Reader) -> ::st
     if !(1..=256).contains(&n) { return r.refuse("bad_value"); }
     if field_operation_id.chars().any(char::is_control) { return r.refuse("bad_value"); }
     Ok(OADownloadOperatorRaiseOperationArguments {
+        operation_id: field_operation_id,
+    })
+}
+
+fn decode_oa_download_operator_restart_operation_arguments(r: &mut Reader) -> ::std::result::Result<OADownloadOperatorRestartOperationArguments, Refusal> {
+    if r.at() != b'{' {
+        return r.refuse("wrong_type");
+    }
+    r.enter()?;
+    r.pos += 1;
+    let mut field_operation_id: ::std::string::String = ::std::default::Default::default();
+    let mut seen: u32 = 0;
+    r.skip_ws();
+    if r.at() != b'}' {
+        loop {
+            r.skip_ws();
+            if r.at() != b'"' {
+                return r.refuse("malformed");
+            }
+            let key = r.string()?;
+            r.skip_ws();
+            if r.at() != b':' {
+                return r.refuse("malformed");
+            }
+            r.pos += 1;
+            r.skip_ws();
+            match key.as_str() {
+                "operation_id" => {
+                    if seen & 1 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 1;
+                    field_operation_id = r.string()?;
+                }
+                _ => {
+                    return r.refuse("unknown_field");
+                }
+            }
+            r.skip_ws();
+            if r.at() != b',' {
+                break;
+            }
+            r.pos += 1;
+        }
+    }
+    if r.at() != b'}' {
+        return r.refuse("malformed");
+    }
+    r.pos += 1;
+    r.depth -= 1;
+    if seen & 1 != 1 {
+        return r.refuse("missing_field");
+    }
+    let n = field_operation_id.len();
+    if !(1..=256).contains(&n) { return r.refuse("bad_value"); }
+    if field_operation_id.chars().any(char::is_control) { return r.refuse("bad_value"); }
+    Ok(OADownloadOperatorRestartOperationArguments {
+        operation_id: field_operation_id,
+    })
+}
+
+fn decode_oa_download_operator_delete_partial_arguments(r: &mut Reader) -> ::std::result::Result<OADownloadOperatorDeletePartialArguments, Refusal> {
+    if r.at() != b'{' {
+        return r.refuse("wrong_type");
+    }
+    r.enter()?;
+    r.pos += 1;
+    let mut field_operation_id: ::std::string::String = ::std::default::Default::default();
+    let mut seen: u32 = 0;
+    r.skip_ws();
+    if r.at() != b'}' {
+        loop {
+            r.skip_ws();
+            if r.at() != b'"' {
+                return r.refuse("malformed");
+            }
+            let key = r.string()?;
+            r.skip_ws();
+            if r.at() != b':' {
+                return r.refuse("malformed");
+            }
+            r.pos += 1;
+            r.skip_ws();
+            match key.as_str() {
+                "operation_id" => {
+                    if seen & 1 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 1;
+                    field_operation_id = r.string()?;
+                }
+                _ => {
+                    return r.refuse("unknown_field");
+                }
+            }
+            r.skip_ws();
+            if r.at() != b',' {
+                break;
+            }
+            r.pos += 1;
+        }
+    }
+    if r.at() != b'}' {
+        return r.refuse("malformed");
+    }
+    r.pos += 1;
+    r.depth -= 1;
+    if seen & 1 != 1 {
+        return r.refuse("missing_field");
+    }
+    let n = field_operation_id.len();
+    if !(1..=256).contains(&n) { return r.refuse("bad_value"); }
+    if field_operation_id.chars().any(char::is_control) { return r.refuse("bad_value"); }
+    Ok(OADownloadOperatorDeletePartialArguments {
         operation_id: field_operation_id,
     })
 }
@@ -1738,6 +2249,114 @@ fn decode_oa_download_operator_raise_operation_result(r: &mut Reader) -> ::std::
     })
 }
 
+fn decode_oa_download_operator_restart_operation_result(r: &mut Reader) -> ::std::result::Result<OADownloadOperatorRestartOperationResult, Refusal> {
+    if r.at() != b'{' {
+        return r.refuse("wrong_type");
+    }
+    r.enter()?;
+    r.pos += 1;
+    let mut field_value: RestartResult = ::std::default::Default::default();
+    let mut seen: u32 = 0;
+    r.skip_ws();
+    if r.at() != b'}' {
+        loop {
+            r.skip_ws();
+            if r.at() != b'"' {
+                return r.refuse("malformed");
+            }
+            let key = r.string()?;
+            r.skip_ws();
+            if r.at() != b':' {
+                return r.refuse("malformed");
+            }
+            r.pos += 1;
+            r.skip_ws();
+            match key.as_str() {
+                "value" => {
+                    if seen & 1 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 1;
+                    field_value = decode_restart_result(r)?;
+                }
+                _ => {
+                    return r.refuse("unknown_field");
+                }
+            }
+            r.skip_ws();
+            if r.at() != b',' {
+                break;
+            }
+            r.pos += 1;
+        }
+    }
+    if r.at() != b'}' {
+        return r.refuse("malformed");
+    }
+    r.pos += 1;
+    r.depth -= 1;
+    if seen & 1 != 1 {
+        return r.refuse("missing_field");
+    }
+    Ok(OADownloadOperatorRestartOperationResult {
+        value: field_value,
+    })
+}
+
+fn decode_oa_download_operator_delete_partial_result(r: &mut Reader) -> ::std::result::Result<OADownloadOperatorDeletePartialResult, Refusal> {
+    if r.at() != b'{' {
+        return r.refuse("wrong_type");
+    }
+    r.enter()?;
+    r.pos += 1;
+    let mut field_value: DeletePartialResult = ::std::default::Default::default();
+    let mut seen: u32 = 0;
+    r.skip_ws();
+    if r.at() != b'}' {
+        loop {
+            r.skip_ws();
+            if r.at() != b'"' {
+                return r.refuse("malformed");
+            }
+            let key = r.string()?;
+            r.skip_ws();
+            if r.at() != b':' {
+                return r.refuse("malformed");
+            }
+            r.pos += 1;
+            r.skip_ws();
+            match key.as_str() {
+                "value" => {
+                    if seen & 1 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 1;
+                    field_value = decode_delete_partial_result(r)?;
+                }
+                _ => {
+                    return r.refuse("unknown_field");
+                }
+            }
+            r.skip_ws();
+            if r.at() != b',' {
+                break;
+            }
+            r.pos += 1;
+        }
+    }
+    if r.at() != b'}' {
+        return r.refuse("malformed");
+    }
+    r.pos += 1;
+    r.depth -= 1;
+    if seen & 1 != 1 {
+        return r.refuse("missing_field");
+    }
+    Ok(OADownloadOperatorDeletePartialResult {
+        value: field_value,
+    })
+}
+
 pub fn decode(data: &[u8]) -> ::std::result::Result<DownloadPage, Refusal> {
     let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
     r.skip_ws();
@@ -1792,6 +2411,42 @@ impl JsonRecord for DownloadPage {
     }
 }
 
+impl JsonRecord for RestartResult {
+    fn to_json(&self) -> ::std::vec::Vec<u8> {
+        let mut out = ::std::vec::Vec::new();
+        enc_restart_result(&mut out, self, 0);
+        out
+    }
+    fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        r.skip_ws();
+        let v = decode_restart_result(&mut r)?;
+        r.skip_ws();
+        if r.pos < r.buf.len() {
+            return r.refuse("trailing_bytes");
+        }
+        Ok(v)
+    }
+}
+
+impl JsonRecord for DeletePartialResult {
+    fn to_json(&self) -> ::std::vec::Vec<u8> {
+        let mut out = ::std::vec::Vec::new();
+        enc_delete_partial_result(&mut out, self, 0);
+        out
+    }
+    fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
+        let mut r = Reader { buf: data, pos: 0, depth: 0, limit: DEPTH_LIMIT };
+        r.skip_ws();
+        let v = decode_delete_partial_result(&mut r)?;
+        r.skip_ws();
+        if r.pos < r.buf.len() {
+            return r.refuse("trailing_bytes");
+        }
+        Ok(v)
+    }
+}
+
 fn service_check_oa_download_operator_list_downloads_arguments(v: &OADownloadOperatorListDownloadsArguments) -> ::std::result::Result<(), Refusal> {
     let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT };
     let n = v.cursor.len();
@@ -1800,6 +2455,22 @@ fn service_check_oa_download_operator_list_downloads_arguments(v: &OADownloadOpe
 }
 
 fn service_check_oa_download_operator_raise_operation_arguments(v: &OADownloadOperatorRaiseOperationArguments) -> ::std::result::Result<(), Refusal> {
+    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT };
+    let n = v.operation_id.len();
+    if !(1..=256).contains(&n) { return r.refuse("bad_value"); }
+    if v.operation_id.chars().any(char::is_control) { return r.refuse("bad_value"); }
+    Ok(())
+}
+
+fn service_check_oa_download_operator_restart_operation_arguments(v: &OADownloadOperatorRestartOperationArguments) -> ::std::result::Result<(), Refusal> {
+    let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT };
+    let n = v.operation_id.len();
+    if !(1..=256).contains(&n) { return r.refuse("bad_value"); }
+    if v.operation_id.chars().any(char::is_control) { return r.refuse("bad_value"); }
+    Ok(())
+}
+
+fn service_check_oa_download_operator_delete_partial_arguments(v: &OADownloadOperatorDeletePartialArguments) -> ::std::result::Result<(), Refusal> {
     let r = Reader { buf: &[], pos: 0, depth: 0, limit: DEPTH_LIMIT };
     let n = v.operation_id.len();
     if !(1..=256).contains(&n) { return r.refuse("bad_value"); }
@@ -1889,6 +2560,23 @@ pub trait DownloadOperator {
     /// earlier runtime serves no abstraction.download/operator@1: resolution
     /// finds no provider, or its endpoint answers unknown_service.
     fn raise_operation(&self, operation_id: ::std::string::String) -> ::std::result::Result<OAImported4, Self::Error>;
+    /// Start the unit's cancelled or failed downloads again as new jobs in the
+    /// same owner's scope, each continuing from the proven bytes its
+    /// predecessor kept. The unit is reached under CancelOperation's id rules.
+    /// Each successor records abstraction.download/restarted@1 naming the job
+    /// it continues. Its sources are tried in the order any download's are, the
+    /// person's download archive first. A cancelled download starts again only
+    /// through this call. Gated by abstraction.download/operation.restart on
+    /// resource abstraction.download/operator@1 before any record is read
+    /// (DL-O5).
+    fn restart_operation(&self, operation_id: ::std::string::String) -> ::std::result::Result<RestartResult, Self::Error>;
+    /// Delete the bytes and checkpoints the unit's ended downloads keep in OA's
+    /// work folder. A partial beside an application's own destination is the
+    /// application's and stays. A later RestartOperation starts from the
+    /// archive or from zero. Gated by abstraction.download/partial.delete on
+    /// resource abstraction.download/operator@1 before any record is read
+    /// (DL-O7).
+    fn delete_partial(&self, operation_id: ::std::string::String) -> ::std::result::Result<DeletePartialResult, Self::Error>;
 }
 
 pub struct DownloadOperatorClient<T> {
@@ -1950,6 +2638,52 @@ impl<T: FrameTransport> DownloadOperator for DownloadOperatorClient<T> {
             return Err(CallError::Service(ServiceError { code: error.code, message: error.message }));
         }
         let result = service_decode(&reply.payload, decode_oa_download_operator_raise_operation_result).map_err(CallError::Refusal)?;
+        Ok(result.value)
+    }
+
+    fn restart_operation(&self, operation_id: ::std::string::String) -> ::std::result::Result<RestartResult, Self::Error> {
+        let args = OADownloadOperatorRestartOperationArguments { operation_id };
+        let arguments = service_encode(&args, service_check_oa_download_operator_restart_operation_arguments, enc_oa_download_operator_restart_operation_arguments, decode_oa_download_operator_restart_operation_arguments).map_err(CallError::Refusal)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.download/operator@1".into(), method: "RestartOperation".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
+        let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
+        if reply.version != 1 {
+            return Err(CallError::Dispatch("unknown_version"));
+        }
+        if reply.service != "abstraction.download/operator@1" || reply.method != "RestartOperation" {
+            return Err(CallError::Dispatch("mismatched_response"));
+        }
+        if !reply.ok {
+            let error = service_decode(&reply.payload, decode_oa_service_error).map_err(CallError::Refusal)?;
+            if error.code.is_empty() {
+                return Err(CallError::Dispatch("invalid_error"));
+            }
+            return Err(CallError::Service(ServiceError { code: error.code, message: error.message }));
+        }
+        let result = service_decode(&reply.payload, decode_oa_download_operator_restart_operation_result).map_err(CallError::Refusal)?;
+        Ok(result.value)
+    }
+
+    fn delete_partial(&self, operation_id: ::std::string::String) -> ::std::result::Result<DeletePartialResult, Self::Error> {
+        let args = OADownloadOperatorDeletePartialArguments { operation_id };
+        let arguments = service_encode(&args, service_check_oa_download_operator_delete_partial_arguments, enc_oa_download_operator_delete_partial_arguments, decode_oa_download_operator_delete_partial_arguments).map_err(CallError::Refusal)?;
+        let request = OAServiceFrame { version: 1, service: "abstraction.download/operator@1".into(), method: "DeletePartial".into(), arguments, timeout_ms: None };
+        let reply = service_exchange_timed(&self.transport, request)?;
+        let reply = service_decode(&reply, decode_oa_service_reply).map_err(CallError::Refusal)?;
+        if reply.version != 1 {
+            return Err(CallError::Dispatch("unknown_version"));
+        }
+        if reply.service != "abstraction.download/operator@1" || reply.method != "DeletePartial" {
+            return Err(CallError::Dispatch("mismatched_response"));
+        }
+        if !reply.ok {
+            let error = service_decode(&reply.payload, decode_oa_service_error).map_err(CallError::Refusal)?;
+            if error.code.is_empty() {
+                return Err(CallError::Dispatch("invalid_error"));
+            }
+            return Err(CallError::Service(ServiceError { code: error.code, message: error.message }));
+        }
+        let result = service_decode(&reply.payload, decode_oa_download_operator_delete_partial_result).map_err(CallError::Refusal)?;
         Ok(result.value)
     }
 }
@@ -2124,6 +2858,120 @@ pub fn decode_download_page_document(data: &[u8]) -> ::std::result::Result<Downl
     Ok(v)
 }
 
+fn named_encode_restart_result(v: &RestartResult, depth: i32) -> ::std::result::Result<::std::vec::Vec<u8>, Refusal> {
+    match ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
+        let mut out = ::std::vec::Vec::new();
+        enc_restart_result(&mut out, v, depth);
+        out
+    })) {
+        Ok(out) => Ok(out),
+        Err(p) => match p.downcast::<Refusal>() {
+            Ok(e) => Err(*e),
+            Err(p) => ::std::panic::resume_unwind(p),
+        },
+    }
+}
+
+fn decode_restart_result_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(RestartResult, usize), Refusal> {
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    if depth < 0 || limit < 1 {
+        return r.refuse("depth_exceeded");
+    }
+    r.skip_ws();
+    let v = decode_restart_result(&mut r)?;
+    Ok((v, r.pos))
+}
+
+fn check_restart_result(v: &RestartResult, depth: i32, limit: i32) -> ::std::result::Result<(), Refusal> {
+    if depth < 0 || limit < 1 {
+        return Err(Refusal { word: "depth_exceeded", offset: 0 });
+    }
+    let out = named_encode_restart_result(v, depth)?;
+    decode_restart_result_at(&out, depth, limit).map(|_| ())
+}
+
+fn encode_restart_result_at(v: &RestartResult, depth: i32) -> ::std::result::Result<::std::vec::Vec<u8>, Refusal> {
+    if !(0..DEPTH_LIMIT).contains(&depth) {
+        return Err(Refusal { word: "depth_exceeded", offset: 0 });
+    }
+    let out = named_encode_restart_result(v, depth)?;
+    decode_restart_result_at(&out, depth, DEPTH_LIMIT)?;
+    Ok(out)
+}
+
+pub fn encode_restart_result_document(v: &RestartResult) -> ::std::result::Result<::std::vec::Vec<u8>, Refusal> {
+    let mut out = encode_restart_result_at(v, 0)?;
+    out.push(b'\n');
+    Ok(out)
+}
+
+pub fn decode_restart_result_document(data: &[u8]) -> ::std::result::Result<RestartResult, Refusal> {
+    let (v, n) = decode_restart_result_at(data, 0, DEPTH_LIMIT)?;
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    r.skip_ws();
+    if r.pos != data.len() {
+        return r.refuse("trailing_bytes");
+    }
+    Ok(v)
+}
+
+fn named_encode_delete_partial_result(v: &DeletePartialResult, depth: i32) -> ::std::result::Result<::std::vec::Vec<u8>, Refusal> {
+    match ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
+        let mut out = ::std::vec::Vec::new();
+        enc_delete_partial_result(&mut out, v, depth);
+        out
+    })) {
+        Ok(out) => Ok(out),
+        Err(p) => match p.downcast::<Refusal>() {
+            Ok(e) => Err(*e),
+            Err(p) => ::std::panic::resume_unwind(p),
+        },
+    }
+}
+
+fn decode_delete_partial_result_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(DeletePartialResult, usize), Refusal> {
+    let mut r = Reader { buf: data, pos: 0, depth, limit: if limit < DEPTH_LIMIT { limit } else { DEPTH_LIMIT } };
+    if depth < 0 || limit < 1 {
+        return r.refuse("depth_exceeded");
+    }
+    r.skip_ws();
+    let v = decode_delete_partial_result(&mut r)?;
+    Ok((v, r.pos))
+}
+
+fn check_delete_partial_result(v: &DeletePartialResult, depth: i32, limit: i32) -> ::std::result::Result<(), Refusal> {
+    if depth < 0 || limit < 1 {
+        return Err(Refusal { word: "depth_exceeded", offset: 0 });
+    }
+    let out = named_encode_delete_partial_result(v, depth)?;
+    decode_delete_partial_result_at(&out, depth, limit).map(|_| ())
+}
+
+fn encode_delete_partial_result_at(v: &DeletePartialResult, depth: i32) -> ::std::result::Result<::std::vec::Vec<u8>, Refusal> {
+    if !(0..DEPTH_LIMIT).contains(&depth) {
+        return Err(Refusal { word: "depth_exceeded", offset: 0 });
+    }
+    let out = named_encode_delete_partial_result(v, depth)?;
+    decode_delete_partial_result_at(&out, depth, DEPTH_LIMIT)?;
+    Ok(out)
+}
+
+pub fn encode_delete_partial_result_document(v: &DeletePartialResult) -> ::std::result::Result<::std::vec::Vec<u8>, Refusal> {
+    let mut out = encode_delete_partial_result_at(v, 0)?;
+    out.push(b'\n');
+    Ok(out)
+}
+
+pub fn decode_delete_partial_result_document(data: &[u8]) -> ::std::result::Result<DeletePartialResult, Refusal> {
+    let (v, n) = decode_delete_partial_result_at(data, 0, DEPTH_LIMIT)?;
+    let mut r = Reader { buf: data, pos: n, depth: 0, limit: DEPTH_LIMIT };
+    r.skip_ws();
+    if r.pos != data.len() {
+        return r.refuse("trailing_bytes");
+    }
+    Ok(v)
+}
+
 /// Items generated crates that include this one, and conformance drivers,
 /// reach. Nothing here is API; it may change in any release.
 pub mod internal {
@@ -2159,5 +3007,29 @@ pub mod internal {
 
     pub fn encode_download_page_at(v: &super::DownloadPage, depth: i32) -> ::std::result::Result<::std::vec::Vec<u8>, super::Refusal> {
         super::encode_download_page_at(v, depth)
+    }
+
+    pub fn decode_restart_result_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(super::RestartResult, usize), super::Refusal> {
+        super::decode_restart_result_at(data, depth, limit)
+    }
+
+    pub fn check_restart_result(v: &super::RestartResult, depth: i32, limit: i32) -> ::std::result::Result<(), super::Refusal> {
+        super::check_restart_result(v, depth, limit)
+    }
+
+    pub fn encode_restart_result_at(v: &super::RestartResult, depth: i32) -> ::std::result::Result<::std::vec::Vec<u8>, super::Refusal> {
+        super::encode_restart_result_at(v, depth)
+    }
+
+    pub fn decode_delete_partial_result_at(data: &[u8], depth: i32, limit: i32) -> ::std::result::Result<(super::DeletePartialResult, usize), super::Refusal> {
+        super::decode_delete_partial_result_at(data, depth, limit)
+    }
+
+    pub fn check_delete_partial_result(v: &super::DeletePartialResult, depth: i32, limit: i32) -> ::std::result::Result<(), super::Refusal> {
+        super::check_delete_partial_result(v, depth, limit)
+    }
+
+    pub fn encode_delete_partial_result_at(v: &super::DeletePartialResult, depth: i32) -> ::std::result::Result<::std::vec::Vec<u8>, super::Refusal> {
+        super::encode_delete_partial_result_at(v, depth)
     }
 }

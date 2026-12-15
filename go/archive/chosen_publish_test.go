@@ -8,6 +8,7 @@ import (
 	"os"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/openabstractions/abstraction-download/go/internal/provenance"
 )
@@ -181,7 +182,15 @@ func TestKeepChosenFailedRenameReportsNoArchiveCopy(t *testing.T) {
 	}
 	useRename(t, os.Rename)
 	want := ChosenState{State: "in_archive", Done: w.Bytes, Total: w.Bytes}
-	if got, err := KeepChosen("", w.SHA256, nil); err != nil || got != want {
+	// A write-back already running holds the queue and takes this choice too:
+	// an earlier test's late folder answer resumes one, and a busy machine
+	// answers late. The state read says waiting until it ends; ask again.
+	got, err := KeepChosen("", w.SHA256, nil)
+	for err == nil && got.State == "waiting" && t.Context().Err() == nil {
+		time.Sleep(10 * time.Millisecond)
+		got, err = KeepChosen("", w.SHA256, nil)
+	}
+	if err != nil || got != want {
 		t.Fatalf("retry after the rename recovers = %+v, %v", got, err)
 	}
 }

@@ -12,6 +12,30 @@
   "definitions": [
     {
       "definition": {
+        "action": "abstraction.download/operation.restart",
+        "owner_contract": "abstraction.download/operator@1",
+        "operations": [
+          "abstraction.download/operator@1#RestartOperation"
+        ],
+        "resource_profile": "abstraction.rights/legacy-exact-string@1",
+        "resource_type": "string (legacy exact resource)",
+        "enforced_by": [
+          "abstraction.download/operator@1"
+        ],
+        "disclosure": "Start any app's cancelled or failed download again from the bytes it kept.",
+        "lifecycle": "Any ended download in the receiving account; the new download belongs to the app whose download it was.",
+        "first_use": "exact",
+        "served": true
+      },
+      "label": "abstraction.download/operation.restart",
+      "supported_selectors": [],
+      "first_use_selectors": [],
+      "collection": "Any ended download in the receiving account; the new download belongs to the app whose download it was.",
+      "all_effect": "",
+      "request_type": "string (legacy exact resource)"
+    },
+    {
+      "definition": {
         "action": "abstraction.download/operator.read",
         "owner_contract": "abstraction.download/operator@1",
         "operations": [
@@ -31,6 +55,30 @@
       "supported_selectors": [],
       "first_use_selectors": [],
       "collection": "All programs' downloads in the receiving account; no host, locator, credential name or path.",
+      "all_effect": "",
+      "request_type": "string (legacy exact resource)"
+    },
+    {
+      "definition": {
+        "action": "abstraction.download/partial.delete",
+        "owner_contract": "abstraction.download/operator@1",
+        "operations": [
+          "abstraction.download/operator@1#DeletePartial"
+        ],
+        "resource_profile": "abstraction.rights/legacy-exact-string@1",
+        "resource_type": "string (legacy exact resource)",
+        "enforced_by": [
+          "abstraction.download/operator@1"
+        ],
+        "disclosure": "Delete the bytes any app's ended download kept in OpenAbstractions' work folder.",
+        "lifecycle": "Any ended download in the receiving account; the record stays and the app's own files are untouched.",
+        "first_use": "none",
+        "served": true
+      },
+      "label": "abstraction.download/partial.delete",
+      "supported_selectors": [],
+      "first_use_selectors": [],
+      "collection": "Any ended download in the receiving account; the record stays and the app's own files are untouched.",
       "all_effect": "",
       "request_type": "string (legacy exact resource)"
     },

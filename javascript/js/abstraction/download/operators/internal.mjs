@@ -96,6 +96,31 @@ function writeList(out, v, depth, enc) {
   out.byte(0x5d);
 }
 
+export const RestartOutcome = Object.freeze({
+  Restarted: "restarted",
+  Unfinished: "unfinished",
+  Complete: "complete",
+  Unsupported: "unsupported",
+  Invalid: "invalid",
+  Unknown: "unknown",
+  Forbidden: "forbidden",
+  Unavailable: "unavailable",
+  AppRemoved: "app_removed",
+  NotPermitted: "not_permitted",
+});
+
+export const DeletePartialOutcome = Object.freeze({
+  Deleted: "deleted",
+  NothingKept: "nothing_kept",
+  Unfinished: "unfinished",
+  InUse: "in_use",
+  Unsupported: "unsupported",
+  Invalid: "invalid",
+  Unknown: "unknown",
+  Forbidden: "forbidden",
+  Unavailable: "unavailable",
+});
+
 export const ServiceErrorCode = Object.freeze({
   HandlerError: "handler_error",
   InvalidResult: "invalid_result",
@@ -106,9 +131,11 @@ export const ServiceErrorCode = Object.freeze({
   Internal: "internal",
 });
 
-export const resourceActions = ["abstraction.download/operator.read", "abstraction.download/schedule.raise"];
+export const resourceActions = ["abstraction.download/operator.read", "abstraction.download/schedule.raise", "abstraction.download/operation.restart", "abstraction.download/partial.delete"];
 
-export const raiseExtensions = ["abstraction.download/raised@1"];
+export const raiseExtensions = ["abstraction.download/raised@1", "abstraction.download/restarted@1"];
+
+export const sourceWords = ["archive", "this_pc", "internet", "mixed"];
 
 export const refusalRules = ["scheme", "credential", "redirect", "address", "local_network", "refused_host"];
 
@@ -127,6 +154,8 @@ function writeDownloadRow(out, v, depth) {
   { const n = ENC.encode(v.refusal).length; if (n > 32) throw new Refusal("bad_value",0); }
   { const n = ENC.encode(v.digest).length; if (n > 135) throw new Refusal("bad_value",0); }
   if (/[^a-z0-9_.:-]/.test(v.digest)) throw new Refusal("bad_value",0);
+  if (v.partialBytes < 0n || v.partialBytes > 9223372036854775807n) throw new Refusal("bad_value",0);
+  { const n = ENC.encode(v.source).length; if (n > 16) throw new Refusal("bad_value",0); }
     if (typeof v.state !== "string") throw new Refusal("wrong_type",0);
     if (v.state !== "pending" && v.state !== "running" && v.state !== "transferred" && v.state !== "complete" && v.state !== "failed" && v.state !== "cancelled") { throw new Refusal("bad_enum",0); }
   out.byte(0x7b);
@@ -267,6 +296,22 @@ function writeDownloadRow(out, v, depth) {
     out.ascii(": ");
     esc(out, v.digest);
   }
+  if (v.partialBytes !== 0n) {
+    out.byte(0x2c);
+    out.byte(0x0a);
+    pad(out, depth + 1);
+    esc(out, "partial_bytes");
+    out.ascii(": ");
+    num(out, v.partialBytes);
+  }
+  if (v.source !== "") {
+    out.byte(0x2c);
+    out.byte(0x0a);
+    pad(out, depth + 1);
+    esc(out, "source");
+    out.ascii(": ");
+    esc(out, v.source);
+  }
   out.byte(0x0a);
   pad(out, depth);
   out.byte(0x7d);
@@ -306,6 +351,80 @@ function writeDownloadPage(out, v, depth) {
   out.byte(0x7d);
 }
 
+function writeRestartResult(out, v, depth) {
+  { const n = ENC.encode(v.operation).length; if (n !== 0 && (n < 1 || n > 256)) throw new Refusal("bad_value",0); }
+  if (/[\u0000-\u001f\u007f-\u009f]/.test(v.operation)) throw new Refusal("bad_value",0);
+  if (v.keptBytes < 0n || v.keptBytes > 9223372036854775807n) throw new Refusal("bad_value",0);
+  { const n = ENC.encode(v.reason).length; if (n > 200) throw new Refusal("bad_value",0); }
+  if (/[\u0000-\u001f\u007f-\u009f]/.test(v.reason)) throw new Refusal("bad_value",0);
+    if (typeof v.outcome !== "string") throw new Refusal("wrong_type",0);
+  out.byte(0x7b);
+  out.byte(0x0a);
+  pad(out, depth + 1);
+  esc(out, "outcome");
+  out.ascii(": ");
+  esc(out, v.outcome);
+  if (v.operation !== "") {
+    out.byte(0x2c);
+    out.byte(0x0a);
+    pad(out, depth + 1);
+    esc(out, "operation");
+    out.ascii(": ");
+    esc(out, v.operation);
+  }
+  if (v.keptBytes !== 0n) {
+    out.byte(0x2c);
+    out.byte(0x0a);
+    pad(out, depth + 1);
+    esc(out, "kept_bytes");
+    out.ascii(": ");
+    num(out, v.keptBytes);
+  }
+  if (v.reason !== "") {
+    out.byte(0x2c);
+    out.byte(0x0a);
+    pad(out, depth + 1);
+    esc(out, "reason");
+    out.ascii(": ");
+    esc(out, v.reason);
+  }
+  out.byte(0x0a);
+  pad(out, depth);
+  out.byte(0x7d);
+}
+
+function writeDeletePartialResult(out, v, depth) {
+  if (v.freed < 0n || v.freed > 9223372036854775807n) throw new Refusal("bad_value",0);
+  { const n = ENC.encode(v.reason).length; if (n > 200) throw new Refusal("bad_value",0); }
+  if (/[\u0000-\u001f\u007f-\u009f]/.test(v.reason)) throw new Refusal("bad_value",0);
+    if (typeof v.outcome !== "string") throw new Refusal("wrong_type",0);
+  out.byte(0x7b);
+  out.byte(0x0a);
+  pad(out, depth + 1);
+  esc(out, "outcome");
+  out.ascii(": ");
+  esc(out, v.outcome);
+  if (v.freed !== 0n) {
+    out.byte(0x2c);
+    out.byte(0x0a);
+    pad(out, depth + 1);
+    esc(out, "freed");
+    out.ascii(": ");
+    num(out, v.freed);
+  }
+  if (v.reason !== "") {
+    out.byte(0x2c);
+    out.byte(0x0a);
+    pad(out, depth + 1);
+    esc(out, "reason");
+    out.ascii(": ");
+    esc(out, v.reason);
+  }
+  out.byte(0x0a);
+  pad(out, depth);
+  out.byte(0x7d);
+}
+
 function writeOADownloadOperatorListDownloadsArguments(out, v, depth) {
   { const n = ENC.encode(v.cursor).length; if (n > 128) throw new Refusal("bad_value",0); }
   out.byte(0x7b);
@@ -326,6 +445,34 @@ function writeOADownloadOperatorListDownloadsArguments(out, v, depth) {
 }
 
 function writeOADownloadOperatorRaiseOperationArguments(out, v, depth) {
+  { const n = ENC.encode(v.operationId).length; if (n < 1 || n > 256) throw new Refusal("bad_value",0); }
+  if (/[\u0000-\u001f\u007f-\u009f]/.test(v.operationId)) throw new Refusal("bad_value",0);
+  out.byte(0x7b);
+  out.byte(0x0a);
+  pad(out, depth + 1);
+  esc(out, "operation_id");
+  out.ascii(": ");
+  esc(out, v.operationId);
+  out.byte(0x0a);
+  pad(out, depth);
+  out.byte(0x7d);
+}
+
+function writeOADownloadOperatorRestartOperationArguments(out, v, depth) {
+  { const n = ENC.encode(v.operationId).length; if (n < 1 || n > 256) throw new Refusal("bad_value",0); }
+  if (/[\u0000-\u001f\u007f-\u009f]/.test(v.operationId)) throw new Refusal("bad_value",0);
+  out.byte(0x7b);
+  out.byte(0x0a);
+  pad(out, depth + 1);
+  esc(out, "operation_id");
+  out.ascii(": ");
+  esc(out, v.operationId);
+  out.byte(0x0a);
+  pad(out, depth);
+  out.byte(0x7d);
+}
+
+function writeOADownloadOperatorDeletePartialArguments(out, v, depth) {
   { const n = ENC.encode(v.operationId).length; if (n < 1 || n > 256) throw new Refusal("bad_value",0); }
   if (/[\u0000-\u001f\u007f-\u009f]/.test(v.operationId)) throw new Refusal("bad_value",0);
   out.byte(0x7b);
@@ -452,6 +599,30 @@ function writeOADownloadOperatorRaiseOperationResult(out, v, depth) {
   esc(out, "value");
   out.ascii(": ");
   writeOAImported4(out, v.value, depth + 1);
+  out.byte(0x0a);
+  pad(out, depth);
+  out.byte(0x7d);
+}
+
+function writeOADownloadOperatorRestartOperationResult(out, v, depth) {
+  out.byte(0x7b);
+  out.byte(0x0a);
+  pad(out, depth + 1);
+  esc(out, "value");
+  out.ascii(": ");
+  writeRestartResult(out, v.value, depth + 1);
+  out.byte(0x0a);
+  pad(out, depth);
+  out.byte(0x7d);
+}
+
+function writeOADownloadOperatorDeletePartialResult(out, v, depth) {
+  out.byte(0x7b);
+  out.byte(0x0a);
+  pad(out, depth + 1);
+  esc(out, "value");
+  out.ascii(": ");
+  writeDeletePartialResult(out, v.value, depth + 1);
   out.byte(0x0a);
   pad(out, depth);
   out.byte(0x7d);
@@ -846,10 +1017,12 @@ function writeTimestamp(s) {
 // and reason its plain words (DL-O4). Refusal is the egress rule from
 // refusal_rules that failed the unit. Updated_at is when the unit last changed:
 // for a unit that ended, when it ended. Digest names the content of a unit that
-// holds one completed download. A row carries no host, locator, credential
+// holds one completed download. Partial_bytes sums the bytes its ended
+// downloads keep in OA's work folder, and source is a source_words word for
+// where its bytes came from (DL-O6). A row carries no host, locator, credential
 // name, path, subject or account.
 export function newDownloadRow() {
-  return { head: "", group: false, applicationTitle: "", state: "", progress: newOAImported1(), operations: 0n, complete: false, scheduleClass: "", raised: false, paused: false, cancellationRequested: false, bytesPerSecond: 0n, secondsLeft: 0n, waiting: "", reason: "", label: "", failure: null, refusal: "", updatedAt: "", digest: "" };
+  return { head: "", group: false, applicationTitle: "", state: "", progress: newOAImported1(), operations: 0n, complete: false, scheduleClass: "", raised: false, paused: false, cancellationRequested: false, bytesPerSecond: 0n, secondsLeft: 0n, waiting: "", reason: "", label: "", failure: null, refusal: "", updatedAt: "", digest: "", partialBytes: 0n, source: "" };
 }
 
 // Rows of every caller scope's units that hold a download, each once at its
@@ -861,11 +1034,41 @@ export function newDownloadPage() {
   return { outcome: "", rows: [], next: "", complete: false };
 }
 
+// restarted carries the successor's head operation id and the bytes it
+// continues from. app_removed means the application that asked for the download
+// was removed, and its work starts no more. not_permitted means the
+// application's permission to download is off; reason says which permission and
+// where the person turns it on. reason is display-grade text, never a path.
+// unfinished means a download in the unit has not ended: resume or raise it
+// instead. complete means every download in the unit was delivered. unsupported
+// means the unit holds no download.
+export function newRestartResult() {
+  return { outcome: "", operation: "", keptBytes: 0n, reason: "" };
+}
+
+// deleted carries the bytes removed. reason is display-grade text, never a
+// path: on forbidden it names where the person can act. nothing_kept means the
+// unit's ended downloads keep no bytes in OA's work folder. unfinished means a
+// download in the unit has not ended: cancel it first. in_use means a live
+// download is reading those bytes (DL-R28) or the archive writer is copying
+// them.
+export function newDeletePartialResult() {
+  return { outcome: "", freed: 0n, reason: "" };
+}
+
 function newOADownloadOperatorListDownloadsArguments() {
   return { cursor: "", limit: 0n };
 }
 
 function newOADownloadOperatorRaiseOperationArguments() {
+  return { operationId: "" };
+}
+
+function newOADownloadOperatorRestartOperationArguments() {
+  return { operationId: "" };
+}
+
+function newOADownloadOperatorDeletePartialArguments() {
   return { operationId: "" };
 }
 
@@ -887,6 +1090,14 @@ function newOADownloadOperatorListDownloadsResult() {
 
 function newOADownloadOperatorRaiseOperationResult() {
   return { value: newOAImported4() };
+}
+
+function newOADownloadOperatorRestartOperationResult() {
+  return { value: newRestartResult() };
+}
+
+function newOADownloadOperatorDeletePartialResult() {
+  return { value: newDeletePartialResult() };
 }
 
 function readDownloadRow(r) {
@@ -985,6 +1196,14 @@ function readDownloadRow(r) {
         if (seen & 524288) throw r.refuse("duplicate_field");
         seen |= 524288;
         v.digest = r.string();
+      } else if (key === "partial_bytes") {
+        if (seen & 1048576) throw r.refuse("duplicate_field");
+        seen |= 1048576;
+        v.partialBytes = r.integer(-9223372036854775808n, 9223372036854775807n);
+      } else if (key === "source") {
+        if (seen & 2097152) throw r.refuse("duplicate_field");
+        seen |= 2097152;
+        v.source = r.string();
       } else {
         throw r.refuse("unknown_field");
       }
@@ -1011,6 +1230,8 @@ function readDownloadRow(r) {
   { const n = ENC.encode(v.refusal).length; if (n > 32) throw r.refuse("bad_value"); }
   { const n = ENC.encode(v.digest).length; if (n > 135) throw r.refuse("bad_value"); }
   if (/[^a-z0-9_.:-]/.test(v.digest)) throw r.refuse("bad_value");
+  if (v.partialBytes < 0n || v.partialBytes > 9223372036854775807n) throw r.refuse("bad_value");
+  { const n = ENC.encode(v.source).length; if (n > 16) throw r.refuse("bad_value"); }
     if (v.state !== "pending" && v.state !== "running" && v.state !== "transferred" && v.state !== "complete" && v.state !== "failed" && v.state !== "cancelled") { throw r.refuse("bad_enum"); }
   return v;
 }
@@ -1065,6 +1286,104 @@ function readDownloadPage(r) {
   return v;
 }
 
+function readRestartResult(r) {
+  if (r.at() !== 0x7b) throw r.refuse("wrong_type");
+  r.enter();
+  r.pos++;
+  const v = newRestartResult();
+  let seen = 0;
+  r.ws();
+  if (r.at() !== 0x7d) {
+    for (;;) {
+      r.ws();
+      if (r.at() !== 0x22) throw r.refuse("malformed");
+      const key = r.string();
+      r.ws();
+      if (r.at() !== 0x3a) throw r.refuse("malformed");
+      r.pos++;
+      r.ws();
+      if (key === "outcome") {
+        if (seen & 1) throw r.refuse("duplicate_field");
+        seen |= 1;
+        v.outcome = r.string();
+      } else if (key === "operation") {
+        if (seen & 2) throw r.refuse("duplicate_field");
+        seen |= 2;
+        v.operation = r.string();
+      } else if (key === "kept_bytes") {
+        if (seen & 4) throw r.refuse("duplicate_field");
+        seen |= 4;
+        v.keptBytes = r.integer(-9223372036854775808n, 9223372036854775807n);
+      } else if (key === "reason") {
+        if (seen & 8) throw r.refuse("duplicate_field");
+        seen |= 8;
+        v.reason = r.string();
+      } else {
+        throw r.refuse("unknown_field");
+      }
+      r.ws();
+      if (r.at() !== 0x2c) break;
+      r.pos++;
+    }
+  }
+  if (r.at() !== 0x7d) throw r.refuse("malformed");
+  r.pos++;
+  r.depth--;
+  if (((seen & 1) >>> 0) !== 1) throw r.refuse("missing_field");
+  { const n = ENC.encode(v.operation).length; if (n !== 0 && (n < 1 || n > 256)) throw r.refuse("bad_value"); }
+  if (/[\u0000-\u001f\u007f-\u009f]/.test(v.operation)) throw r.refuse("bad_value");
+  if (v.keptBytes < 0n || v.keptBytes > 9223372036854775807n) throw r.refuse("bad_value");
+  { const n = ENC.encode(v.reason).length; if (n > 200) throw r.refuse("bad_value"); }
+  if (/[\u0000-\u001f\u007f-\u009f]/.test(v.reason)) throw r.refuse("bad_value");
+  return v;
+}
+
+function readDeletePartialResult(r) {
+  if (r.at() !== 0x7b) throw r.refuse("wrong_type");
+  r.enter();
+  r.pos++;
+  const v = newDeletePartialResult();
+  let seen = 0;
+  r.ws();
+  if (r.at() !== 0x7d) {
+    for (;;) {
+      r.ws();
+      if (r.at() !== 0x22) throw r.refuse("malformed");
+      const key = r.string();
+      r.ws();
+      if (r.at() !== 0x3a) throw r.refuse("malformed");
+      r.pos++;
+      r.ws();
+      if (key === "outcome") {
+        if (seen & 1) throw r.refuse("duplicate_field");
+        seen |= 1;
+        v.outcome = r.string();
+      } else if (key === "freed") {
+        if (seen & 2) throw r.refuse("duplicate_field");
+        seen |= 2;
+        v.freed = r.integer(-9223372036854775808n, 9223372036854775807n);
+      } else if (key === "reason") {
+        if (seen & 4) throw r.refuse("duplicate_field");
+        seen |= 4;
+        v.reason = r.string();
+      } else {
+        throw r.refuse("unknown_field");
+      }
+      r.ws();
+      if (r.at() !== 0x2c) break;
+      r.pos++;
+    }
+  }
+  if (r.at() !== 0x7d) throw r.refuse("malformed");
+  r.pos++;
+  r.depth--;
+  if (((seen & 1) >>> 0) !== 1) throw r.refuse("missing_field");
+  if (v.freed < 0n || v.freed > 9223372036854775807n) throw r.refuse("bad_value");
+  { const n = ENC.encode(v.reason).length; if (n > 200) throw r.refuse("bad_value"); }
+  if (/[\u0000-\u001f\u007f-\u009f]/.test(v.reason)) throw r.refuse("bad_value");
+  return v;
+}
+
 function readOADownloadOperatorListDownloadsArguments(r) {
   if (r.at() !== 0x7b) throw r.refuse("wrong_type");
   r.enter();
@@ -1110,6 +1429,80 @@ function readOADownloadOperatorRaiseOperationArguments(r) {
   r.enter();
   r.pos++;
   const v = newOADownloadOperatorRaiseOperationArguments();
+  let seen = 0;
+  r.ws();
+  if (r.at() !== 0x7d) {
+    for (;;) {
+      r.ws();
+      if (r.at() !== 0x22) throw r.refuse("malformed");
+      const key = r.string();
+      r.ws();
+      if (r.at() !== 0x3a) throw r.refuse("malformed");
+      r.pos++;
+      r.ws();
+      if (key === "operation_id") {
+        if (seen & 1) throw r.refuse("duplicate_field");
+        seen |= 1;
+        v.operationId = r.string();
+      } else {
+        throw r.refuse("unknown_field");
+      }
+      r.ws();
+      if (r.at() !== 0x2c) break;
+      r.pos++;
+    }
+  }
+  if (r.at() !== 0x7d) throw r.refuse("malformed");
+  r.pos++;
+  r.depth--;
+  if (((seen & 1) >>> 0) !== 1) throw r.refuse("missing_field");
+  { const n = ENC.encode(v.operationId).length; if (n < 1 || n > 256) throw r.refuse("bad_value"); }
+  if (/[\u0000-\u001f\u007f-\u009f]/.test(v.operationId)) throw r.refuse("bad_value");
+  return v;
+}
+
+function readOADownloadOperatorRestartOperationArguments(r) {
+  if (r.at() !== 0x7b) throw r.refuse("wrong_type");
+  r.enter();
+  r.pos++;
+  const v = newOADownloadOperatorRestartOperationArguments();
+  let seen = 0;
+  r.ws();
+  if (r.at() !== 0x7d) {
+    for (;;) {
+      r.ws();
+      if (r.at() !== 0x22) throw r.refuse("malformed");
+      const key = r.string();
+      r.ws();
+      if (r.at() !== 0x3a) throw r.refuse("malformed");
+      r.pos++;
+      r.ws();
+      if (key === "operation_id") {
+        if (seen & 1) throw r.refuse("duplicate_field");
+        seen |= 1;
+        v.operationId = r.string();
+      } else {
+        throw r.refuse("unknown_field");
+      }
+      r.ws();
+      if (r.at() !== 0x2c) break;
+      r.pos++;
+    }
+  }
+  if (r.at() !== 0x7d) throw r.refuse("malformed");
+  r.pos++;
+  r.depth--;
+  if (((seen & 1) >>> 0) !== 1) throw r.refuse("missing_field");
+  { const n = ENC.encode(v.operationId).length; if (n < 1 || n > 256) throw r.refuse("bad_value"); }
+  if (/[\u0000-\u001f\u007f-\u009f]/.test(v.operationId)) throw r.refuse("bad_value");
+  return v;
+}
+
+function readOADownloadOperatorDeletePartialArguments(r) {
+  if (r.at() !== 0x7b) throw r.refuse("wrong_type");
+  r.enter();
+  r.pos++;
+  const v = newOADownloadOperatorDeletePartialArguments();
   let seen = 0;
   r.ws();
   if (r.at() !== 0x7d) {
@@ -1353,6 +1746,76 @@ function readOADownloadOperatorRaiseOperationResult(r) {
   return v;
 }
 
+function readOADownloadOperatorRestartOperationResult(r) {
+  if (r.at() !== 0x7b) throw r.refuse("wrong_type");
+  r.enter();
+  r.pos++;
+  const v = newOADownloadOperatorRestartOperationResult();
+  let seen = 0;
+  r.ws();
+  if (r.at() !== 0x7d) {
+    for (;;) {
+      r.ws();
+      if (r.at() !== 0x22) throw r.refuse("malformed");
+      const key = r.string();
+      r.ws();
+      if (r.at() !== 0x3a) throw r.refuse("malformed");
+      r.pos++;
+      r.ws();
+      if (key === "value") {
+        if (seen & 1) throw r.refuse("duplicate_field");
+        seen |= 1;
+        v.value = readRestartResult(r);
+      } else {
+        throw r.refuse("unknown_field");
+      }
+      r.ws();
+      if (r.at() !== 0x2c) break;
+      r.pos++;
+    }
+  }
+  if (r.at() !== 0x7d) throw r.refuse("malformed");
+  r.pos++;
+  r.depth--;
+  if (((seen & 1) >>> 0) !== 1) throw r.refuse("missing_field");
+  return v;
+}
+
+function readOADownloadOperatorDeletePartialResult(r) {
+  if (r.at() !== 0x7b) throw r.refuse("wrong_type");
+  r.enter();
+  r.pos++;
+  const v = newOADownloadOperatorDeletePartialResult();
+  let seen = 0;
+  r.ws();
+  if (r.at() !== 0x7d) {
+    for (;;) {
+      r.ws();
+      if (r.at() !== 0x22) throw r.refuse("malformed");
+      const key = r.string();
+      r.ws();
+      if (r.at() !== 0x3a) throw r.refuse("malformed");
+      r.pos++;
+      r.ws();
+      if (key === "value") {
+        if (seen & 1) throw r.refuse("duplicate_field");
+        seen |= 1;
+        v.value = readDeletePartialResult(r);
+      } else {
+        throw r.refuse("unknown_field");
+      }
+      r.ws();
+      if (r.at() !== 0x2c) break;
+      r.pos++;
+    }
+  }
+  if (r.at() !== 0x7d) throw r.refuse("malformed");
+  r.pos++;
+  r.depth--;
+  if (((seen & 1) >>> 0) !== 1) throw r.refuse("missing_field");
+  return v;
+}
+
 export function decode(data) {
   const r = new Reader(data);
   r.ws();
@@ -1365,6 +1828,8 @@ export function decode(data) {
 const JSON_RECORDS = Object.freeze({
   DownloadRow: [writeDownloadRow, readDownloadRow],
   DownloadPage: [writeDownloadPage, readDownloadPage],
+  RestartResult: [writeRestartResult, readRestartResult],
+  DeletePartialResult: [writeDeletePartialResult, readDeletePartialResult],
 });
 
 // toJson writes one record, named by kind, as JSON laid out as this module's
@@ -1452,15 +1917,21 @@ function _serviceCheck(kind, value, depth = 0) {
 }
 
 const _serviceRecords = Object.create(null);
-_serviceRecords["DownloadRow"] = [["head","string","never"],["group","bool","never"],["applicationTitle","string","never"],["state","string","never"],["progress","OAImported1","never"],["operations","i64","never"],["complete","bool","never"],["scheduleClass","string","never"],["raised","bool","never"],["paused","bool","never"],["cancellationRequested","bool","never"],["bytesPerSecond","i64","zero"],["secondsLeft","i64","zero"],["waiting","string","zero"],["reason","string","zero"],["label","string","absent"],["failure","OAImported2","absent"],["refusal","string","zero"],["updatedAt","string","zero"],["digest","string","zero"],];
+_serviceRecords["DownloadRow"] = [["head","string","never"],["group","bool","never"],["applicationTitle","string","never"],["state","string","never"],["progress","OAImported1","never"],["operations","i64","never"],["complete","bool","never"],["scheduleClass","string","never"],["raised","bool","never"],["paused","bool","never"],["cancellationRequested","bool","never"],["bytesPerSecond","i64","zero"],["secondsLeft","i64","zero"],["waiting","string","zero"],["reason","string","zero"],["label","string","absent"],["failure","OAImported2","absent"],["refusal","string","zero"],["updatedAt","string","zero"],["digest","string","zero"],["partialBytes","i64","zero"],["source","string","zero"],];
 _serviceRecords["DownloadPage"] = [["outcome","string","never"],["rows","list<DownloadRow>","never"],["next","string","never"],["complete","bool","never"],];
+_serviceRecords["RestartResult"] = [["outcome","string","never"],["operation","string","absent"],["keptBytes","i64","zero"],["reason","string","zero"],];
+_serviceRecords["DeletePartialResult"] = [["outcome","string","never"],["freed","i64","zero"],["reason","string","zero"],];
 _serviceRecords["OADownloadOperatorListDownloadsArguments"] = [["cursor","string","never"],["limit","i64","never"],];
 _serviceRecords["OADownloadOperatorRaiseOperationArguments"] = [["operationId","string","never"],];
+_serviceRecords["OADownloadOperatorRestartOperationArguments"] = [["operationId","string","never"],];
+_serviceRecords["OADownloadOperatorDeletePartialArguments"] = [["operationId","string","never"],];
 _serviceRecords["OAServiceFrame"] = [["version","i32","never"],["service","string","never"],["method","string","never"],["arguments","json","never"],["timeoutMs","i64","absent"],];
 _serviceRecords["OAServiceReply"] = [["version","i32","never"],["service","string","never"],["method","string","never"],["ok","bool","never"],["payload","json","never"],];
 _serviceRecords["OAServiceError"] = [["code","string","never"],["message","string","never"],];
 _serviceRecords["OADownloadOperatorListDownloadsResult"] = [["value","DownloadPage","never"],];
 _serviceRecords["OADownloadOperatorRaiseOperationResult"] = [["value","OAImported4","never"],];
+_serviceRecords["OADownloadOperatorRestartOperationResult"] = [["value","RestartResult","never"],];
+_serviceRecords["OADownloadOperatorDeletePartialResult"] = [["value","DeletePartialResult","never"],];
 
 function _serviceRequest(service, method, argumentsBytes, timeoutMs) {
   return _serviceEncode(writeOAServiceFrame, {
@@ -1520,6 +1991,32 @@ export class DownloadOperatorClient {
     const _frame = await _serviceExchange(this._transport, _request, "abstraction.download/operator@1", "RaiseOperation", _payload);
     const _reply = _serviceResponse(_frame, "abstraction.download/operator@1", "RaiseOperation");
     const _result = _serviceDecode(readOADownloadOperatorRaiseOperationResult, _reply, 1);
+    return _result.value;
+  }
+
+  async restartOperation(operationId) {
+    const _args = newOADownloadOperatorRestartOperationArguments();
+    _args.operationId = operationId;
+    _serviceCheck("OADownloadOperatorRestartOperationArguments", _args);
+    const _payload = _serviceEncode(writeOADownloadOperatorRestartOperationArguments, _args, 1);
+    _serviceDecode(readOADownloadOperatorRestartOperationArguments, _payload, 1);
+    const _request = _serviceRequest("abstraction.download/operator@1", "RestartOperation", _payload);
+    const _frame = await _serviceExchange(this._transport, _request, "abstraction.download/operator@1", "RestartOperation", _payload);
+    const _reply = _serviceResponse(_frame, "abstraction.download/operator@1", "RestartOperation");
+    const _result = _serviceDecode(readOADownloadOperatorRestartOperationResult, _reply, 1);
+    return _result.value;
+  }
+
+  async deletePartial(operationId) {
+    const _args = newOADownloadOperatorDeletePartialArguments();
+    _args.operationId = operationId;
+    _serviceCheck("OADownloadOperatorDeletePartialArguments", _args);
+    const _payload = _serviceEncode(writeOADownloadOperatorDeletePartialArguments, _args, 1);
+    _serviceDecode(readOADownloadOperatorDeletePartialArguments, _payload, 1);
+    const _request = _serviceRequest("abstraction.download/operator@1", "DeletePartial", _payload);
+    const _frame = await _serviceExchange(this._transport, _request, "abstraction.download/operator@1", "DeletePartial", _payload);
+    const _reply = _serviceResponse(_frame, "abstraction.download/operator@1", "DeletePartial");
+    const _result = _serviceDecode(readOADownloadOperatorDeletePartialResult, _reply, 1);
     return _result.value;
   }
 }
@@ -1639,8 +2136,10 @@ _importedChecks["OAImported2"] = checkImportedOAImported2;
 _importedChecks["OAImported4"] = checkImportedOAImported4;
 
 const _namedRecords = Object.create(null);
-_namedRecords["DownloadRow"] = [["head","string","never"],["group","bool","never"],["applicationTitle","string","never"],["state","string","never"],["progress","OAImported1","never"],["operations","i64","never"],["complete","bool","never"],["scheduleClass","string","never"],["raised","bool","never"],["paused","bool","never"],["cancellationRequested","bool","never"],["bytesPerSecond","i64","zero"],["secondsLeft","i64","zero"],["waiting","string","zero"],["reason","string","zero"],["label","string","absent"],["failure","OAImported2","absent"],["refusal","string","zero"],["updatedAt","string","zero"],["digest","string","zero"],];
+_namedRecords["DownloadRow"] = [["head","string","never"],["group","bool","never"],["applicationTitle","string","never"],["state","string","never"],["progress","OAImported1","never"],["operations","i64","never"],["complete","bool","never"],["scheduleClass","string","never"],["raised","bool","never"],["paused","bool","never"],["cancellationRequested","bool","never"],["bytesPerSecond","i64","zero"],["secondsLeft","i64","zero"],["waiting","string","zero"],["reason","string","zero"],["label","string","absent"],["failure","OAImported2","absent"],["refusal","string","zero"],["updatedAt","string","zero"],["digest","string","zero"],["partialBytes","i64","zero"],["source","string","zero"],];
 _namedRecords["DownloadPage"] = [["outcome","string","never"],["rows","list<DownloadRow>","never"],["next","string","never"],["complete","bool","never"],];
+_namedRecords["RestartResult"] = [["outcome","string","never"],["operation","string","absent"],["keptBytes","i64","zero"],["reason","string","zero"],];
+_namedRecords["DeletePartialResult"] = [["outcome","string","never"],["freed","i64","zero"],["reason","string","zero"],];
 function _namedCheck(kind, value, depth = 0, limit = DEPTH_LIMIT) {
   if (depth > limit) throw new Refusal("depth_exceeded", 0);
   let valid = false;
@@ -1686,6 +2185,14 @@ export function checkDownloadRow(v, depth = 0, limit = DEPTH_LIMIT) {
 
 export function checkDownloadPage(v, depth = 0, limit = DEPTH_LIMIT) {
   _namedCheck("DownloadPage", v, depth, Math.min(limit, DEPTH_LIMIT));
+}
+
+export function checkRestartResult(v, depth = 0, limit = DEPTH_LIMIT) {
+  _namedCheck("RestartResult", v, depth, Math.min(limit, DEPTH_LIMIT));
+}
+
+export function checkDeletePartialResult(v, depth = 0, limit = DEPTH_LIMIT) {
+  _namedCheck("DeletePartialResult", v, depth, Math.min(limit, DEPTH_LIMIT));
 }
 
 export function decodeDownloadRowAt(data, depth, limit) {
@@ -1755,6 +2262,80 @@ export function encodeDownloadPage(v) {
 
 export function decodeDownloadPage(data) {
   const [v, n] = decodeDownloadPageAt(data, 0, DEPTH_LIMIT);
+  const r = new Reader(data);
+  r.pos = n;
+  r.ws();
+  if (r.pos !== r.buf.length) throw r.refuse("trailing_bytes");
+  return v;
+}
+
+export function decodeRestartResultAt(data, depth, limit) {
+  const r = new Reader(data);
+  if (depth < 0 || limit < 1) throw r.refuse("depth_exceeded");
+  r.depth = depth;
+  r.limit = Math.min(limit, DEPTH_LIMIT);
+  r.ws();
+  const v = readRestartResult(r);
+  return [v, r.pos];
+}
+
+export function encodeRestartResultAt(v, depth) {
+  if (depth < 0 || depth >= DEPTH_LIMIT) throw new Refusal("depth_exceeded", 0);
+  checkRestartResult(v, depth, DEPTH_LIMIT);
+  const out = new Out();
+  writeRestartResult(out, v, depth);
+  const bytes = out.bytes();
+  decodeRestartResultAt(bytes, depth, DEPTH_LIMIT);
+  return bytes;
+}
+
+export function encodeRestartResult(v) {
+  const bytes = encodeRestartResultAt(v, 0);
+  const out = new Uint8Array(bytes.length + 1);
+  out.set(bytes);
+  out[bytes.length] = 0x0a;
+  return out;
+}
+
+export function decodeRestartResult(data) {
+  const [v, n] = decodeRestartResultAt(data, 0, DEPTH_LIMIT);
+  const r = new Reader(data);
+  r.pos = n;
+  r.ws();
+  if (r.pos !== r.buf.length) throw r.refuse("trailing_bytes");
+  return v;
+}
+
+export function decodeDeletePartialResultAt(data, depth, limit) {
+  const r = new Reader(data);
+  if (depth < 0 || limit < 1) throw r.refuse("depth_exceeded");
+  r.depth = depth;
+  r.limit = Math.min(limit, DEPTH_LIMIT);
+  r.ws();
+  const v = readDeletePartialResult(r);
+  return [v, r.pos];
+}
+
+export function encodeDeletePartialResultAt(v, depth) {
+  if (depth < 0 || depth >= DEPTH_LIMIT) throw new Refusal("depth_exceeded", 0);
+  checkDeletePartialResult(v, depth, DEPTH_LIMIT);
+  const out = new Out();
+  writeDeletePartialResult(out, v, depth);
+  const bytes = out.bytes();
+  decodeDeletePartialResultAt(bytes, depth, DEPTH_LIMIT);
+  return bytes;
+}
+
+export function encodeDeletePartialResult(v) {
+  const bytes = encodeDeletePartialResultAt(v, 0);
+  const out = new Uint8Array(bytes.length + 1);
+  out.set(bytes);
+  out[bytes.length] = 0x0a;
+  return out;
+}
+
+export function decodeDeletePartialResult(data) {
+  const [v, n] = decodeDeletePartialResultAt(data, 0, DEPTH_LIMIT);
   const r = new Reader(data);
   r.pos = n;
   r.ws();

@@ -59,6 +59,29 @@ func CheckWriteSpace(folder string, size int64) error {
 	return nil
 }
 
+// FreeSpace reads the free bytes of the volume holding folder within the
+// archive's probe bound. ok is false when the volume does not answer in time
+// or this platform cannot read its space.
+func FreeSpace(folder string) (free int64, ok bool) {
+	type answer struct {
+		free int64
+		err  error
+	}
+	done := make(chan answer, 1)
+	go func() {
+		free, _, err := volumeSpace(folder)
+		done <- answer{free, err}
+	}()
+	timer := time.NewTimer(probeTimeout)
+	defer timer.Stop()
+	select {
+	case got := <-done:
+		return got.free, got.err == nil && got.free >= 0
+	case <-timer.C:
+		return 0, false
+	}
+}
+
 // writtenName is the state file that counts the bytes the write-back put in
 // the archive for each app.
 const writtenName = "download-archive-written.json"

@@ -4,16 +4,19 @@
 The release_candidate branch carries source whose sibling modules are not
 published yet. This writes a go.work that uses the module in MODULE_DIR and
 every openabstractions module it requires, directly or through a sibling,
-each checked out from its public repository at the same branch. The evening
-pushes the branch only to repositories that differ from public main, so a
-sibling's branch belongs to this nightly when its head carries the same
-commit subject as this repository's head ("OpenAbstractions nightly DATE").
-A sibling with no branch, or with a branch an earlier nightly left, takes
-main, which is the nightly tree; the summary names it.
+each checked out from its public repository. The head commit of a nightly
+names the tree of every repository the evening prepared or found up to date
+("Nightly-Tree: REPO TREE", scripts/publish.sh). A sibling joins at its
+release_candidate head or its main head, whichever has exactly that tree; the
+evening pushes one repository after another, so a sibling whose tree has not
+arrived yet is cloned again until the wait ends, and then the step stops
+with a sentence naming the sibling and both trees. It never builds with any
+other head. The summary names the ref and tree of each sibling.
 
 Usage: nightly_workspace.py MODULE_DIR BRANCH WORKDIR
        nightly_workspace.py --github MODULE_DIR
        nightly_workspace.py --tags MODULE_DIR SIBLING...
+       nightly_workspace.py --siblings ROOT REPO...
 The first form prints the go.work path. The second is the one workflow step
 every build.yml runs: on a release_candidate ref it writes the workspace
 under RUNNER_TEMP, sets GOWORK for the later steps and lists the siblings in
@@ -25,7 +28,11 @@ Needs git and network access to github.com. The third form prints NAME=TAG
 for each named sibling (abstraction-NAME), the release tag of the version
 MODULE_DIR/go.mod requires, and appends the lines to GITHUB_OUTPUT when it
 is set; a sibling go.mod does not require, or requires at a pseudo-version,
-fails it.
+fails it. The fourth, for a nightly ref of a workflow that writes its own
+go.work, checks each REPO out under ROOT/REPO at the head whose tree the
+nightly commit names, with the same wait and the same stop; a REPO the
+commit names no tree for is no repository the evening publishes (the
+websocket fork) and stays at the version go.mod pins.
 """
 import argparse
 import os
@@ -60,19 +67,37 @@ def split_module(path):
     return repo, sub
 
 
-def head_subject(directory):
-    """The subject of the commit checked out in directory, or '' when git cannot read it."""
-    result = subprocess.run(['git', '-C', str(directory), 'log', '-1', '--format=%s'], capture_output=True, text=True)
+def head_message(directory):
+    """The message of the commit checked out in directory, or '' when git cannot read it."""
+    result = subprocess.run(['git', '-C', str(directory), 'log', '-1', '--format=%B'], capture_output=True, text=True)
+    return result.stdout if result.returncode == 0 else ''
+
+
+def head_tree(directory):
+    """The tree of the commit checked out in directory, or '' when git cannot read it."""
+    result = subprocess.run(['git', '-C', str(directory), 'rev-parse', 'HEAD^{tree}'], capture_output=True, text=True)
     return result.stdout.strip() if result.returncode == 0 else ''
 
 
-NIGHTLY_DATE = re.compile(r'nightly (\d{4}-\d{2}-\d{2})$')
+NAMED_TREE = re.compile(r'^Nightly-Tree: (\S+) ([0-9a-f]{40})$', re.M)
 
 
-def earlier_nightly(found, nightly):
-    """True when subject found names a nightly dated before the nightly subject."""
-    a, b = NIGHTLY_DATE.search(found or ''), NIGHTLY_DATE.search(nightly or '')
-    return bool(a and b and a.group(1) < b.group(1))
+def named_trees(message):
+    """{repository: tree} of the Nightly-Tree lines of a nightly commit message."""
+    return dict(NAMED_TREE.findall(message or ''))
+
+
+SIBLING_NAME = re.compile(r'github\.com/openabstractions/([A-Za-z0-9._-]+)')
+
+
+def unnamed_siblings(message, go_mods, own, published):
+    """The repositories of published (the ones the evening publishes) the go.mod texts go_mods name
+    (github.com/openabstractions/REPO, as the charter's workspace step reads them) that the nightly
+    commit message leaves without a Nightly-Tree line, own apart. Public CI builds such a sibling at its
+    go.mod pin, which names a version not tagged yet."""
+    named = named_trees(message)
+    wanted = {repo for text in go_mods for repo in SIBLING_NAME.findall(text)}
+    return sorted((wanted & set(published)) - set(named) - {own})
 
 
 def remove_clone(target):
@@ -83,30 +108,44 @@ def remove_clone(target):
     shutil.rmtree(target, onerror=writable)
 
 
-def checkout(repo, branch, root, clone, nightly=None, subject=None, deadline=None, sleep=None, clock=None):
-    """Check repo out under root at branch, or at main when branch is absent
-    or, with nightly set, when its head subject is another nightly's.
-    The evening pushes one repository after another and each push starts its
-    CI at once, so a sibling whose branch still holds an earlier nightly is
-    cloned again until deadline (a clock() value) passes.
-    Returns the ref used."""
+def checkout(repo, branch, root, clone, trees=None, tree_of=None, deadline=None, sleep=None, clock=None):
+    """Check repo out under root and return the ref used, or None when root already holds it.
+
+    Without trees: branch, or main when branch is absent. With trees (a nightly): the branch or
+    main head whose tree is trees[repo], cloned again until deadline (a clock() value) while
+    neither is; past it, or when trees names no tree for repo, SystemExit says so."""
     target = root / repo
     if target.is_dir():
         return None
     url = 'https://' + ORG + repo
-    clock, sleep = clock or time.monotonic, sleep or time.sleep
-    while clone(['git', 'clone', '-q', '--depth', '1', '--branch', branch, url, str(target)]) == 0:
-        found = (subject or head_subject)(target) if nightly else None
-        if not nightly or found == nightly:
+    if trees is None:
+        if clone(['git', 'clone', '-q', '--depth', '1', '--branch', branch, url, str(target)]) == 0:
             return branch
-        remove_clone(target)
-        if deadline is None or clock() >= deadline or not earlier_nightly(found, nightly):
-            break
-        print('nightly_workspace: %s %s holds %r; waiting for %r' % (repo, branch, found, nightly), file=sys.stderr)
+        if clone(['git', 'clone', '-q', '--depth', '1', url, str(target)]) != 0:
+            raise SystemExit('nightly_workspace: cannot check out ' + url)
+        return 'main'
+    want = trees.get(repo)
+    if not want:
+        raise SystemExit('nightly_workspace: this nightly commit names no tree for %s, so no head of it is known to '
+                         'belong to this nightly; the evening prepares every sibling it requires' % repo)
+    clock, sleep, tree_of = clock or time.monotonic, sleep or time.sleep, tree_of or head_tree
+    while True:
+        found = {}
+        for ref, argv in ((branch, ['--branch', branch]), ('main', [])):
+            if clone(['git', 'clone', '-q', '--depth', '1', *argv, url, str(target)]) != 0:
+                found[ref] = 'absent'
+                continue
+            found[ref] = tree_of(target)
+            if found[ref] == want:
+                return '%s (tree %s)' % (ref, want[:12])
+            remove_clone(target)
+        if deadline is None or clock() >= deadline:
+            raise SystemExit('nightly_workspace: %s has no head with tree %s, the tree this nightly was prepared with '
+                             '(%s); the evening has not pushed it, or pushed another since'
+                             % (repo, want, ', '.join('%s %s' % row for row in found.items())))
+        print('nightly_workspace: %s holds %s; waiting for tree %s' % (
+            repo, ', '.join('%s %s' % row for row in found.items()), want), file=sys.stderr)
         sleep(min(15, max(0.0, deadline - clock())))
-    if clone(['git', 'clone', '-q', '--depth', '1', url, str(target)]) != 0:
-        raise SystemExit('nightly_workspace: cannot check out ' + url)
-    return 'main'
 
 
 def imports(directory):
@@ -132,7 +171,7 @@ def owning_module(repo_dir, sub):
     return None
 
 
-def workspace(module_dir, branch, workdir, clone=None, root=None, nightly=None, subject=None, deadline=None,
+def workspace(module_dir, branch, workdir, clone=None, root=None, trees=None, tree_of=None, deadline=None,
               sleep=None, clock=None):
     """Write workdir/go.work and return (path, {repo: ref}).
 
@@ -162,7 +201,11 @@ def workspace(module_dir, branch, workdir, clone=None, root=None, nightly=None, 
             base, sub = own_root, split_module(path)[1]
         else:
             repo, sub = split_module(path)
-            ref = checkout(repo, branch, root, clone, nightly, subject, deadline, sleep, clock)
+            if trees is not None and repo not in trees and not (root / repo).is_dir():
+                # The nightly names every repository the evening publishes; another one, such as the
+                # websocket fork, is an outside module and builds at the version go.mod pins.
+                continue
+            ref = checkout(repo, branch, root, clone, trees, tree_of, deadline, sleep, clock)
             if ref:
                 refs[repo] = ref
             base = root / repo
@@ -276,7 +319,46 @@ def tags_step(module_dir, names, environ=None):
     return 0
 
 
-def github_step(module_dir, environ=None, clone=None, download=None, subject=None, sleep=None, clock=None):
+def nightly_head(environ, message=None, clock=None):
+    """(branch, {repo: tree}, deadline, clock) of the nightly ref a workflow
+    builds: the trees its head commit names and the end of the wait for
+    siblings the evening has not pushed yet, which comes from the workflow."""
+    branch = environ.get('GITHUB_REF', '')[len('refs/heads/'):]
+    trees = named_trees((message or head_message)(Path(environ['GITHUB_WORKSPACE'])))
+    if not trees:
+        raise SystemExit('nightly_workspace: this nightly commit names no Nightly-Tree, so no sibling head is known '
+                         'to belong to it; publish.sh names every repository the evening prepared or found up to date')
+    wait = float(environ.get('NIGHTLY_SIBLING_WAIT_SECONDS') or SIBLING_WAIT_SECONDS)
+    clock = clock or time.monotonic
+    return branch, trees, clock() + wait, clock
+
+
+def siblings_step(root, repos, environ=None, clone=None, message=None, tree_of=None, sleep=None, clock=None):
+    """The --siblings form, for a workflow that writes its own go.work over
+    many modules (the charter's build.yml): each of repos checked out under
+    root at the head whose tree the nightly commit names, as workspace does
+    for one module. Returns {repo: ref} and lists them in the step summary."""
+    environ = os.environ if environ is None else environ
+    branch, trees, deadline, clock = nightly_head(environ, message, clock)
+    clone = clone or (lambda argv: subprocess.run(argv).returncode)
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    refs = {}
+    for repo in sorted(set(repos) & set(trees)):
+        # A repository the nightly names no tree for is no repository the evening publishes, such as
+        # the websocket fork: it stays at the version go.mod pins.
+        ref = checkout(repo, branch, root, clone, trees, tree_of, deadline, sleep, clock)
+        if ref:
+            refs[repo] = ref
+    if environ.get('GITHUB_STEP_SUMMARY'):
+        with open(environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8', newline='\n') as summary:
+            summary.write('\n### Nightly siblings (repository: ref)\n\n')
+            summary.write(''.join('- %s: %s\n' % row for row in sorted(refs.items())) or '- none\n')
+    return refs
+
+
+def github_step(module_dir, environ=None, clone=None, download=None, message=None, tree_of=None, sleep=None,
+                clock=None):
     """The workflow step: siblings beside the repository on every ref; a
     nightly ref also gets its sibling workspace through GITHUB_ENV; every
     other ref keeps the module's pinned set and records its go.sum rows."""
@@ -287,13 +369,9 @@ def github_step(module_dir, environ=None, clone=None, download=None, subject=Non
         record_sums(module_dir, download)
         released_siblings(module_dir, beside, clone)
         return None
-    branch = ref[len('refs/heads/'):]
-    nightly = (subject or head_subject)(Path(environ['GITHUB_WORKSPACE']))
-    # The wait for siblings the evening has not pushed yet comes from the workflow.
-    wait = float(environ.get('NIGHTLY_SIBLING_WAIT_SECONDS') or SIBLING_WAIT_SECONDS)
-    clock = clock or time.monotonic
+    branch, trees, deadline, clock = nightly_head(environ, message, clock)
     work, refs = workspace(module_dir, branch, Path(environ['RUNNER_TEMP']) / 'nightly', clone, root=beside,
-                           nightly=nightly, subject=subject, deadline=clock() + wait, sleep=sleep, clock=clock)
+                           trees=trees, tree_of=tree_of, deadline=deadline, sleep=sleep, clock=clock)
     with open(environ['GITHUB_ENV'], 'a', encoding='utf-8', newline='\n') as env:
         env.write('GOWORK=%s\n' % work)
     with open(environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8', newline='\n') as summary:
@@ -309,6 +387,13 @@ def main(argv):
             print(__doc__, file=sys.stderr)
             return 2
         return tags_step(argv[2], argv[3:])
+    if len(argv) > 1 and argv[1] == '--siblings':
+        if len(argv) < 3:
+            print(__doc__, file=sys.stderr)
+            return 2
+        for repo, ref in sorted(siblings_step(argv[2], argv[3:]).items()):
+            print('%s: %s' % (repo, ref))
+        return 0
     parser.add_argument('--github', action='store_true', help='run as the workflow step for MODULE_DIR')
     parser.add_argument('module_dir')
     parser.add_argument('branch', nargs='?')

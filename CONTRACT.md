@@ -923,17 +923,25 @@ The person's view of every app's downloads, and the raise behind the Panel's
 `abstraction.job/operator@1`. Decided in
 `decisions/RULINGS-2026-11-23-downloads-page.md`.
 
-**[DL-O1] Two actions decide the operator, per call.** `resource_actions`
+**[DL-O1] Four actions decide the operator, per call.** `resource_actions`
 names exactly `abstraction.download/operator.read`, which decides
-`ListDownloads`, and `abstraction.download/schedule.raise`, which decides
-`RaiseOperation`, each on the resource `abstraction.download/operator@1`.
+`ListDownloads`, `abstraction.download/schedule.raise`, which decides
+`RaiseOperation`, `abstraction.download/operation.restart`, which decides
+`RestartOperation`, and `abstraction.download/partial.delete`, which decides
+`DeletePartial`, each on the resource `abstraction.download/operator@1`.
+Operator programs hold them by installation, `partial.delete` only the
+Panel, and the person's click asks
+nothing.
 Every call MUST ask the configured rights check, with no cached permit, before
 any record is read. With no configured rights check every call is `forbidden`;
 a rights check that cannot be obtained is `unavailable` and reads or changes
-nothing. Neither action asks a first-use question. The runtime registers both
-beside the job's actions, and each operator program holds both by
+nothing. `operation.restart` asks any other caller's app one first-use
+question, "<App> wants to start other apps' stopped downloads again", and the answer
+persists; the other three ask nothing, and any other caller is refused.
+The runtime registers all four
+beside the job's actions, and the operator programs hold them by
 installation when a download executor is composed. `inventory.read` grants
-neither: JOB-A13 keeps the submitting program off every job snapshot and
+none of them: JOB-A13 keeps the submitting program off every job snapshot and
 unit.
 
 **[DL-O2] A row names the app that asked.** `ListDownloads` lists one
@@ -1019,6 +1027,35 @@ minutes, rounded up, from 120 s.
 Go only; `go/serve/operator_test.go` and
 `abstraction-facade/go/runtime/download_operator_rights_test.go` hold the
 rows, the rules, the budget, the raise and the words.
+
+**[DL-O5] Try again continues the kept bytes.** `RestartOperation`
+submits one successor per ended download of the unit: same arguments, the
+predecessor's owner scope, a fresh idempotency key in that owner's current
+epoch. The successor's record carries `abstraction.download/restarted@1`,
+`{"from":"<predecessor id>"}`, which only the runtime writes. The successor's
+runner moves the predecessor's `work/<id>` partial and checkpoint into its own
+`work/<id>` under its lease, then resumes from the proven prefix (DL-R1). A
+predecessor whose partial is gone starts from DL-R44's order. No other path
+restarts a cancelled download: the sweep, a reopened page, a setup step and a
+recovery never do (DL-R43, JOB-A7).
+
+**[DL-O6] A row says what is kept and where it came from.** `partial_bytes`
+sums the bytes the unit's ended downloads keep in OA's work folder. `source`
+is `archive`, `this_pc` (the store or another download, DL-R28) or
+`internet` when every byte the unit delivered or kept came from that place by
+DL-R54's record, and `mixed` otherwise. Its words come from the service
+(DL-O4): "From your network folder", "Already on this PC", "From the
+internet", "From several places".
+
+**[DL-O7] Delete partial file deletes only OA's work bytes.** `DeletePartial`
+removes each ended download's `work/<id>` partial and its DL-R28 stages. It
+keeps the job record, whose checkpoint then proves nothing. It answers
+`in_use` while a live download continues those bytes. A partial beside an
+app's own destination (`<final>.part`, DL-S17) is the app's file and stays.
+
+**[DL-O8] Kept bytes are never unseen.** A unit with `partial_bytes` above
+zero stays listed, and job retention never retires its record while its bytes
+stay. The Storage page counts these bytes.
 
 ## Versions
 

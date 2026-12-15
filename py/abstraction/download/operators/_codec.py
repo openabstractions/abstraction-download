@@ -125,6 +125,31 @@ def _open_enum(cls, value):
         return value
 
 
+class RestartOutcome(_StrEnum):
+    RESTARTED = "restarted"
+    UNFINISHED = "unfinished"
+    COMPLETE = "complete"
+    UNSUPPORTED = "unsupported"
+    INVALID = "invalid"
+    UNKNOWN = "unknown"
+    FORBIDDEN = "forbidden"
+    UNAVAILABLE = "unavailable"
+    APP_REMOVED = "app_removed"
+    NOT_PERMITTED = "not_permitted"
+
+
+class DeletePartialOutcome(_StrEnum):
+    DELETED = "deleted"
+    NOTHING_KEPT = "nothing_kept"
+    UNFINISHED = "unfinished"
+    IN_USE = "in_use"
+    UNSUPPORTED = "unsupported"
+    INVALID = "invalid"
+    UNKNOWN = "unknown"
+    FORBIDDEN = "forbidden"
+    UNAVAILABLE = "unavailable"
+
+
 class ServiceErrorCode(_StrEnum):
     HANDLER_ERROR = "handler_error"
     INVALID_RESULT = "invalid_result"
@@ -135,10 +160,13 @@ class ServiceErrorCode(_StrEnum):
     INTERNAL = "internal"
 
 
-RESOURCE_ACTIONS = ["abstraction.download/operator.read", "abstraction.download/schedule.raise"]
+RESOURCE_ACTIONS = ["abstraction.download/operator.read", "abstraction.download/schedule.raise", "abstraction.download/operation.restart", "abstraction.download/partial.delete"]
 
 
-RAISE_EXTENSIONS = ["abstraction.download/raised@1"]
+RAISE_EXTENSIONS = ["abstraction.download/raised@1", "abstraction.download/restarted@1"]
+
+
+SOURCE_WORDS = ["archive", "this_pc", "internet", "mixed"]
 
 
 REFUSAL_RULES = ["scheme", "credential", "redirect", "address", "local_network", "refused_host"]
@@ -159,7 +187,9 @@ class DownloadRow:
     and reason its plain words (DL-O4). Refusal is the egress rule from
     refusal_rules that failed the unit. Updated_at is when the unit last
     changed: for a unit that ended, when it ended. Digest names the content of a
-    unit that holds one completed download. A row carries no host, locator,
+    unit that holds one completed download. Partial_bytes sums the bytes its
+    ended downloads keep in OA's work folder, and source is a source_words word
+    for where its bytes came from (DL-O6). A row carries no host, locator,
     credential name, path, subject or account."""
 
     head: str = ""
@@ -182,6 +212,8 @@ class DownloadRow:
     refusal: str = ""
     updated_at: str = ""
     digest: str = ""
+    partial_bytes: int = 0
+    source: str = ""
 
 
 @dataclasses.dataclass(kw_only=True)
@@ -199,6 +231,37 @@ class DownloadPage:
 
 
 @dataclasses.dataclass(kw_only=True)
+class RestartResult:
+    """restarted carries the successor's head operation id and the bytes it
+    continues from. app_removed means the application that asked for the
+    download was removed, and its work starts no more. not_permitted means the
+    application's permission to download is off; reason says which permission
+    and where the person turns it on. reason is display-grade text, never a
+    path. unfinished means a download in the unit has not ended: resume or raise
+    it instead. complete means every download in the unit was delivered.
+    unsupported means the unit holds no download."""
+
+    outcome: RestartOutcome | str = ""
+    operation: str = ""
+    kept_bytes: int = 0
+    reason: str = ""
+
+
+@dataclasses.dataclass(kw_only=True)
+class DeletePartialResult:
+    """deleted carries the bytes removed. reason is display-grade text, never a
+    path: on forbidden it names where the person can act. nothing_kept means the
+    unit's ended downloads keep no bytes in OA's work folder. unfinished means a
+    download in the unit has not ended: cancel it first. in_use means a live
+    download is reading those bytes (DL-R28) or the archive writer is copying
+    them."""
+
+    outcome: DeletePartialOutcome | str = ""
+    freed: int = 0
+    reason: str = ""
+
+
+@dataclasses.dataclass(kw_only=True)
 class _DownloadOperatorListDownloadsArguments:
     cursor: str = ""
     limit: int = 0
@@ -206,6 +269,16 @@ class _DownloadOperatorListDownloadsArguments:
 
 @dataclasses.dataclass(kw_only=True)
 class _DownloadOperatorRaiseOperationArguments:
+    operation_id: str = ""
+
+
+@dataclasses.dataclass(kw_only=True)
+class _DownloadOperatorRestartOperationArguments:
+    operation_id: str = ""
+
+
+@dataclasses.dataclass(kw_only=True)
+class _DownloadOperatorDeletePartialArguments:
     operation_id: str = ""
 
 
@@ -243,6 +316,16 @@ class _DownloadOperatorRaiseOperationResult:
     value: _dependency_acceptance.OperatorIntent = dataclasses.field(default_factory=_Imported4)
 
 
+@dataclasses.dataclass(kw_only=True)
+class _DownloadOperatorRestartOperationResult:
+    value: RestartResult = dataclasses.field(default_factory=RestartResult)
+
+
+@dataclasses.dataclass(kw_only=True)
+class _DownloadOperatorDeletePartialResult:
+    value: DeletePartialResult = dataclasses.field(default_factory=DeletePartialResult)
+
+
 def _write_download_row(out, v, depth):
     if isinstance(v.head, str):
         _size = len(v.head.encode("utf-8", "surrogatepass"))
@@ -277,6 +360,11 @@ def _write_download_row(out, v, depth):
         _size = len(v.digest.encode("utf-8", "surrogatepass"))
         if _size > 135: raise Refusal("bad_value", 0)
     if isinstance(v.digest, str) and not all(c in "abcdefghijklmnopqrstuvwxyz0123456789_.:-" for c in v.digest): raise Refusal("bad_value", 0)
+    if type(v.partial_bytes) is not int: raise Refusal("wrong_type", 0)
+    if v.partial_bytes < 0 or v.partial_bytes > 9223372036854775807: raise Refusal("bad_value", 0)
+    if isinstance(v.source, str):
+        _size = len(v.source.encode("utf-8", "surrogatepass"))
+        if _size > 16: raise Refusal("bad_value", 0)
     _closed_enum(_ImportedEnum0, v.state)
     out += b"{"
     out += b"\n"
@@ -407,6 +495,20 @@ def _write_download_row(out, v, depth):
         _esc(out, "digest")
         out += b": "
         _esc(out, v.digest)
+    if v.partial_bytes != 0:
+        out += b","
+        out += b"\n"
+        _pad(out, depth + 1)
+        _esc(out, "partial_bytes")
+        out += b": "
+        _num(out, v.partial_bytes)
+    if v.source:
+        out += b","
+        out += b"\n"
+        _pad(out, depth + 1)
+        _esc(out, "source")
+        out += b": "
+        _esc(out, v.source)
     out += b"\n"
     _pad(out, depth)
     out += b"}"
@@ -449,6 +551,85 @@ def _write_download_page(out, v, depth):
     out += b"}"
 
 
+def _write_restart_result(out, v, depth):
+    if isinstance(v.operation, str):
+        _size = len(v.operation.encode("utf-8", "surrogatepass"))
+        if _size != 0 and (_size < 1 or _size > 256): raise Refusal("bad_value", 0)
+    if isinstance(v.operation, str) and any(c < "\x20" or "\x7f" <= c <= "\x9f" for c in v.operation): raise Refusal("bad_value", 0)
+    if type(v.kept_bytes) is not int: raise Refusal("wrong_type", 0)
+    if v.kept_bytes < 0 or v.kept_bytes > 9223372036854775807: raise Refusal("bad_value", 0)
+    if isinstance(v.reason, str):
+        _size = len(v.reason.encode("utf-8", "surrogatepass"))
+        if _size > 200: raise Refusal("bad_value", 0)
+    if isinstance(v.reason, str) and any(c < "\x20" or "\x7f" <= c <= "\x9f" for c in v.reason): raise Refusal("bad_value", 0)
+    if not isinstance(v.outcome, str):
+        raise Refusal("wrong_type", 0)
+    out += b"{"
+    out += b"\n"
+    _pad(out, depth + 1)
+    _esc(out, "outcome")
+    out += b": "
+    _esc(out, v.outcome)
+    if v.operation:
+        out += b","
+        out += b"\n"
+        _pad(out, depth + 1)
+        _esc(out, "operation")
+        out += b": "
+        _esc(out, v.operation)
+    if v.kept_bytes != 0:
+        out += b","
+        out += b"\n"
+        _pad(out, depth + 1)
+        _esc(out, "kept_bytes")
+        out += b": "
+        _num(out, v.kept_bytes)
+    if v.reason:
+        out += b","
+        out += b"\n"
+        _pad(out, depth + 1)
+        _esc(out, "reason")
+        out += b": "
+        _esc(out, v.reason)
+    out += b"\n"
+    _pad(out, depth)
+    out += b"}"
+
+
+def _write_delete_partial_result(out, v, depth):
+    if type(v.freed) is not int: raise Refusal("wrong_type", 0)
+    if v.freed < 0 or v.freed > 9223372036854775807: raise Refusal("bad_value", 0)
+    if isinstance(v.reason, str):
+        _size = len(v.reason.encode("utf-8", "surrogatepass"))
+        if _size > 200: raise Refusal("bad_value", 0)
+    if isinstance(v.reason, str) and any(c < "\x20" or "\x7f" <= c <= "\x9f" for c in v.reason): raise Refusal("bad_value", 0)
+    if not isinstance(v.outcome, str):
+        raise Refusal("wrong_type", 0)
+    out += b"{"
+    out += b"\n"
+    _pad(out, depth + 1)
+    _esc(out, "outcome")
+    out += b": "
+    _esc(out, v.outcome)
+    if v.freed != 0:
+        out += b","
+        out += b"\n"
+        _pad(out, depth + 1)
+        _esc(out, "freed")
+        out += b": "
+        _num(out, v.freed)
+    if v.reason:
+        out += b","
+        out += b"\n"
+        _pad(out, depth + 1)
+        _esc(out, "reason")
+        out += b": "
+        _esc(out, v.reason)
+    out += b"\n"
+    _pad(out, depth)
+    out += b"}"
+
+
 def _write_oa_download_operator_list_downloads_arguments(out, v, depth):
     if isinstance(v.cursor, str):
         _size = len(v.cursor.encode("utf-8", "surrogatepass"))
@@ -471,6 +652,38 @@ def _write_oa_download_operator_list_downloads_arguments(out, v, depth):
 
 
 def _write_oa_download_operator_raise_operation_arguments(out, v, depth):
+    if isinstance(v.operation_id, str):
+        _size = len(v.operation_id.encode("utf-8", "surrogatepass"))
+        if _size < 1 or _size > 256: raise Refusal("bad_value", 0)
+    if isinstance(v.operation_id, str) and any(c < "\x20" or "\x7f" <= c <= "\x9f" for c in v.operation_id): raise Refusal("bad_value", 0)
+    out += b"{"
+    out += b"\n"
+    _pad(out, depth + 1)
+    _esc(out, "operation_id")
+    out += b": "
+    _esc(out, v.operation_id)
+    out += b"\n"
+    _pad(out, depth)
+    out += b"}"
+
+
+def _write_oa_download_operator_restart_operation_arguments(out, v, depth):
+    if isinstance(v.operation_id, str):
+        _size = len(v.operation_id.encode("utf-8", "surrogatepass"))
+        if _size < 1 or _size > 256: raise Refusal("bad_value", 0)
+    if isinstance(v.operation_id, str) and any(c < "\x20" or "\x7f" <= c <= "\x9f" for c in v.operation_id): raise Refusal("bad_value", 0)
+    out += b"{"
+    out += b"\n"
+    _pad(out, depth + 1)
+    _esc(out, "operation_id")
+    out += b": "
+    _esc(out, v.operation_id)
+    out += b"\n"
+    _pad(out, depth)
+    out += b"}"
+
+
+def _write_oa_download_operator_delete_partial_arguments(out, v, depth):
     if isinstance(v.operation_id, str):
         _size = len(v.operation_id.encode("utf-8", "surrogatepass"))
         if _size < 1 or _size > 256: raise Refusal("bad_value", 0)
@@ -598,6 +811,30 @@ def _write_oa_download_operator_raise_operation_result(out, v, depth):
     _esc(out, "value")
     out += b": "
     _write_oa_imported4(out, v.value, depth + 1)
+    out += b"\n"
+    _pad(out, depth)
+    out += b"}"
+
+
+def _write_oa_download_operator_restart_operation_result(out, v, depth):
+    out += b"{"
+    out += b"\n"
+    _pad(out, depth + 1)
+    _esc(out, "value")
+    out += b": "
+    _write_restart_result(out, v.value, depth + 1)
+    out += b"\n"
+    _pad(out, depth)
+    out += b"}"
+
+
+def _write_oa_download_operator_delete_partial_result(out, v, depth):
+    out += b"{"
+    out += b"\n"
+    _pad(out, depth + 1)
+    _esc(out, "value")
+    out += b": "
+    _write_delete_partial_result(out, v.value, depth + 1)
     out += b"\n"
     _pad(out, depth)
     out += b"}"
@@ -1160,6 +1397,16 @@ def _read_download_row(r):
                     raise r.refuse("duplicate_field")
                 seen |= 524288
                 v.digest = r.string()
+            elif key == "partial_bytes":
+                if seen & 1048576:
+                    raise r.refuse("duplicate_field")
+                seen |= 1048576
+                v.partial_bytes = r.integer(-9223372036854775808, 9223372036854775807)
+            elif key == "source":
+                if seen & 2097152:
+                    raise r.refuse("duplicate_field")
+                seen |= 2097152
+                v.source = r.string()
             else:
                 raise r.refuse("unknown_field")
             r.ws()
@@ -1194,6 +1441,9 @@ def _read_download_row(r):
     _size = len(v.digest.encode("utf-8", "surrogatepass"))
     if _size > 135: raise r.refuse("bad_value")
     if not all(c in "abcdefghijklmnopqrstuvwxyz0123456789_.:-" for c in v.digest): raise r.refuse("bad_value")
+    if v.partial_bytes < 0 or v.partial_bytes > 9223372036854775807: raise r.refuse("bad_value")
+    _size = len(v.source.encode("utf-8", "surrogatepass"))
+    if _size > 16: raise r.refuse("bad_value")
     try:
         v.state = _ImportedEnum0(v.state)
     except ValueError:
@@ -1263,6 +1513,122 @@ def _read_download_page(r):
     return v
 
 
+def _read_restart_result(r):
+    if r.at() != _LBRACE:
+        raise r.refuse("wrong_type")
+    r.enter()
+    r.pos += 1
+    v = RestartResult()
+    seen = 0
+    r.ws()
+    if r.at() != _RBRACE:
+        while True:
+            r.ws()
+            if r.at() != _QUOTE:
+                raise r.refuse("malformed")
+            key = r.string()
+            r.ws()
+            if r.at() != _COLON:
+                raise r.refuse("malformed")
+            r.pos += 1
+            r.ws()
+            if key == "outcome":
+                if seen & 1:
+                    raise r.refuse("duplicate_field")
+                seen |= 1
+                v.outcome = r.string()
+            elif key == "operation":
+                if seen & 2:
+                    raise r.refuse("duplicate_field")
+                seen |= 2
+                v.operation = r.string()
+            elif key == "kept_bytes":
+                if seen & 4:
+                    raise r.refuse("duplicate_field")
+                seen |= 4
+                v.kept_bytes = r.integer(-9223372036854775808, 9223372036854775807)
+            elif key == "reason":
+                if seen & 8:
+                    raise r.refuse("duplicate_field")
+                seen |= 8
+                v.reason = r.string()
+            else:
+                raise r.refuse("unknown_field")
+            r.ws()
+            if r.at() != _COMMA:
+                break
+            r.pos += 1
+    if r.at() != _RBRACE:
+        raise r.refuse("malformed")
+    r.pos += 1
+    r.depth -= 1
+    if seen & 1 != 1:
+        raise r.refuse("missing_field")
+    _size = len(v.operation.encode("utf-8", "surrogatepass"))
+    if _size != 0 and (_size < 1 or _size > 256): raise r.refuse("bad_value")
+    if any(c < "\x20" or "\x7f" <= c <= "\x9f" for c in v.operation): raise r.refuse("bad_value")
+    if v.kept_bytes < 0 or v.kept_bytes > 9223372036854775807: raise r.refuse("bad_value")
+    _size = len(v.reason.encode("utf-8", "surrogatepass"))
+    if _size > 200: raise r.refuse("bad_value")
+    if any(c < "\x20" or "\x7f" <= c <= "\x9f" for c in v.reason): raise r.refuse("bad_value")
+    v.outcome = _open_enum(RestartOutcome, v.outcome)
+    return v
+
+
+def _read_delete_partial_result(r):
+    if r.at() != _LBRACE:
+        raise r.refuse("wrong_type")
+    r.enter()
+    r.pos += 1
+    v = DeletePartialResult()
+    seen = 0
+    r.ws()
+    if r.at() != _RBRACE:
+        while True:
+            r.ws()
+            if r.at() != _QUOTE:
+                raise r.refuse("malformed")
+            key = r.string()
+            r.ws()
+            if r.at() != _COLON:
+                raise r.refuse("malformed")
+            r.pos += 1
+            r.ws()
+            if key == "outcome":
+                if seen & 1:
+                    raise r.refuse("duplicate_field")
+                seen |= 1
+                v.outcome = r.string()
+            elif key == "freed":
+                if seen & 2:
+                    raise r.refuse("duplicate_field")
+                seen |= 2
+                v.freed = r.integer(-9223372036854775808, 9223372036854775807)
+            elif key == "reason":
+                if seen & 4:
+                    raise r.refuse("duplicate_field")
+                seen |= 4
+                v.reason = r.string()
+            else:
+                raise r.refuse("unknown_field")
+            r.ws()
+            if r.at() != _COMMA:
+                break
+            r.pos += 1
+    if r.at() != _RBRACE:
+        raise r.refuse("malformed")
+    r.pos += 1
+    r.depth -= 1
+    if seen & 1 != 1:
+        raise r.refuse("missing_field")
+    if v.freed < 0 or v.freed > 9223372036854775807: raise r.refuse("bad_value")
+    _size = len(v.reason.encode("utf-8", "surrogatepass"))
+    if _size > 200: raise r.refuse("bad_value")
+    if any(c < "\x20" or "\x7f" <= c <= "\x9f" for c in v.reason): raise r.refuse("bad_value")
+    v.outcome = _open_enum(DeletePartialOutcome, v.outcome)
+    return v
+
+
 def _read_oa_download_operator_list_downloads_arguments(r):
     if r.at() != _LBRACE:
         raise r.refuse("wrong_type")
@@ -1315,6 +1681,90 @@ def _read_oa_download_operator_raise_operation_arguments(r):
     r.enter()
     r.pos += 1
     v = _DownloadOperatorRaiseOperationArguments()
+    seen = 0
+    r.ws()
+    if r.at() != _RBRACE:
+        while True:
+            r.ws()
+            if r.at() != _QUOTE:
+                raise r.refuse("malformed")
+            key = r.string()
+            r.ws()
+            if r.at() != _COLON:
+                raise r.refuse("malformed")
+            r.pos += 1
+            r.ws()
+            if key == "operation_id":
+                if seen & 1:
+                    raise r.refuse("duplicate_field")
+                seen |= 1
+                v.operation_id = r.string()
+            else:
+                raise r.refuse("unknown_field")
+            r.ws()
+            if r.at() != _COMMA:
+                break
+            r.pos += 1
+    if r.at() != _RBRACE:
+        raise r.refuse("malformed")
+    r.pos += 1
+    r.depth -= 1
+    if seen & 1 != 1:
+        raise r.refuse("missing_field")
+    _size = len(v.operation_id.encode("utf-8", "surrogatepass"))
+    if _size < 1 or _size > 256: raise r.refuse("bad_value")
+    if any(c < "\x20" or "\x7f" <= c <= "\x9f" for c in v.operation_id): raise r.refuse("bad_value")
+    return v
+
+
+def _read_oa_download_operator_restart_operation_arguments(r):
+    if r.at() != _LBRACE:
+        raise r.refuse("wrong_type")
+    r.enter()
+    r.pos += 1
+    v = _DownloadOperatorRestartOperationArguments()
+    seen = 0
+    r.ws()
+    if r.at() != _RBRACE:
+        while True:
+            r.ws()
+            if r.at() != _QUOTE:
+                raise r.refuse("malformed")
+            key = r.string()
+            r.ws()
+            if r.at() != _COLON:
+                raise r.refuse("malformed")
+            r.pos += 1
+            r.ws()
+            if key == "operation_id":
+                if seen & 1:
+                    raise r.refuse("duplicate_field")
+                seen |= 1
+                v.operation_id = r.string()
+            else:
+                raise r.refuse("unknown_field")
+            r.ws()
+            if r.at() != _COMMA:
+                break
+            r.pos += 1
+    if r.at() != _RBRACE:
+        raise r.refuse("malformed")
+    r.pos += 1
+    r.depth -= 1
+    if seen & 1 != 1:
+        raise r.refuse("missing_field")
+    _size = len(v.operation_id.encode("utf-8", "surrogatepass"))
+    if _size < 1 or _size > 256: raise r.refuse("bad_value")
+    if any(c < "\x20" or "\x7f" <= c <= "\x9f" for c in v.operation_id): raise r.refuse("bad_value")
+    return v
+
+
+def _read_oa_download_operator_delete_partial_arguments(r):
+    if r.at() != _LBRACE:
+        raise r.refuse("wrong_type")
+    r.enter()
+    r.pos += 1
+    v = _DownloadOperatorDeletePartialArguments()
     seen = 0
     r.ws()
     if r.at() != _RBRACE:
@@ -1591,6 +2041,84 @@ def _read_oa_download_operator_raise_operation_result(r):
     return v
 
 
+def _read_oa_download_operator_restart_operation_result(r):
+    if r.at() != _LBRACE:
+        raise r.refuse("wrong_type")
+    r.enter()
+    r.pos += 1
+    v = _DownloadOperatorRestartOperationResult()
+    seen = 0
+    r.ws()
+    if r.at() != _RBRACE:
+        while True:
+            r.ws()
+            if r.at() != _QUOTE:
+                raise r.refuse("malformed")
+            key = r.string()
+            r.ws()
+            if r.at() != _COLON:
+                raise r.refuse("malformed")
+            r.pos += 1
+            r.ws()
+            if key == "value":
+                if seen & 1:
+                    raise r.refuse("duplicate_field")
+                seen |= 1
+                v.value = _read_restart_result(r)
+            else:
+                raise r.refuse("unknown_field")
+            r.ws()
+            if r.at() != _COMMA:
+                break
+            r.pos += 1
+    if r.at() != _RBRACE:
+        raise r.refuse("malformed")
+    r.pos += 1
+    r.depth -= 1
+    if seen & 1 != 1:
+        raise r.refuse("missing_field")
+    return v
+
+
+def _read_oa_download_operator_delete_partial_result(r):
+    if r.at() != _LBRACE:
+        raise r.refuse("wrong_type")
+    r.enter()
+    r.pos += 1
+    v = _DownloadOperatorDeletePartialResult()
+    seen = 0
+    r.ws()
+    if r.at() != _RBRACE:
+        while True:
+            r.ws()
+            if r.at() != _QUOTE:
+                raise r.refuse("malformed")
+            key = r.string()
+            r.ws()
+            if r.at() != _COLON:
+                raise r.refuse("malformed")
+            r.pos += 1
+            r.ws()
+            if key == "value":
+                if seen & 1:
+                    raise r.refuse("duplicate_field")
+                seen |= 1
+                v.value = _read_delete_partial_result(r)
+            else:
+                raise r.refuse("unknown_field")
+            r.ws()
+            if r.at() != _COMMA:
+                break
+            r.pos += 1
+    if r.at() != _RBRACE:
+        raise r.refuse("malformed")
+    r.pos += 1
+    r.depth -= 1
+    if seen & 1 != 1:
+        raise r.refuse("missing_field")
+    return v
+
+
 def decode(data):
     r = _Reader(bytes(data))
     r.ws()
@@ -1604,6 +2132,8 @@ def decode(data):
 _JSON_RECORDS = {
     DownloadRow: (_write_download_row, _read_download_row),
     DownloadPage: (_write_download_page, _read_download_page),
+    RestartResult: (_write_restart_result, _read_restart_result),
+    DeletePartialResult: (_write_delete_partial_result, _read_delete_partial_result),
 }
 
 
@@ -1943,15 +2473,21 @@ def serve_endpoint(frame, program, version, *services, closed=None):
     return _service_reply(request, "", DispatchError("unknown_service"))
 
 _SERVICE_RECORDS = {
-    "DownloadRow": (DownloadRow, [("head", "string", "never"), ("group", "bool", "never"), ("application_title", "string", "never"), ("state", "enum", "never"), ("progress", "OAImported1", "never"), ("operations", "i64", "never"), ("complete", "bool", "never"), ("schedule_class", "string", "never"), ("raised", "bool", "never"), ("paused", "bool", "never"), ("cancellation_requested", "bool", "never"), ("bytes_per_second", "i64", "zero"), ("seconds_left", "i64", "zero"), ("waiting", "string", "zero"), ("reason", "string", "zero"), ("label", "string", "absent"), ("failure", "OAImported2", "absent"), ("refusal", "string", "zero"), ("updated_at", "string", "zero"), ("digest", "string", "zero"), ]),
+    "DownloadRow": (DownloadRow, [("head", "string", "never"), ("group", "bool", "never"), ("application_title", "string", "never"), ("state", "enum", "never"), ("progress", "OAImported1", "never"), ("operations", "i64", "never"), ("complete", "bool", "never"), ("schedule_class", "string", "never"), ("raised", "bool", "never"), ("paused", "bool", "never"), ("cancellation_requested", "bool", "never"), ("bytes_per_second", "i64", "zero"), ("seconds_left", "i64", "zero"), ("waiting", "string", "zero"), ("reason", "string", "zero"), ("label", "string", "absent"), ("failure", "OAImported2", "absent"), ("refusal", "string", "zero"), ("updated_at", "string", "zero"), ("digest", "string", "zero"), ("partial_bytes", "i64", "zero"), ("source", "string", "zero"), ]),
     "DownloadPage": (DownloadPage, [("outcome", "enum", "never"), ("rows", "list<DownloadRow>", "never"), ("next", "string", "never"), ("complete", "bool", "never"), ]),
+    "RestartResult": (RestartResult, [("outcome", "enum", "never"), ("operation", "string", "absent"), ("kept_bytes", "i64", "zero"), ("reason", "string", "zero"), ]),
+    "DeletePartialResult": (DeletePartialResult, [("outcome", "enum", "never"), ("freed", "i64", "zero"), ("reason", "string", "zero"), ]),
     "OADownloadOperatorListDownloadsArguments": (_DownloadOperatorListDownloadsArguments, [("cursor", "string", "never"), ("limit", "i64", "never"), ]),
     "OADownloadOperatorRaiseOperationArguments": (_DownloadOperatorRaiseOperationArguments, [("operation_id", "string", "never"), ]),
+    "OADownloadOperatorRestartOperationArguments": (_DownloadOperatorRestartOperationArguments, [("operation_id", "string", "never"), ]),
+    "OADownloadOperatorDeletePartialArguments": (_DownloadOperatorDeletePartialArguments, [("operation_id", "string", "never"), ]),
     "OAServiceFrame": (_ServiceFrame, [("version", "i32", "never"), ("service", "string", "never"), ("method", "string", "never"), ("arguments", "json", "never"), ("timeout_ms", "i64", "absent"), ]),
     "OAServiceReply": (_ServiceReply, [("version", "i32", "never"), ("service", "string", "never"), ("method", "string", "never"), ("ok", "bool", "never"), ("payload", "json", "never"), ]),
     "OAServiceError": (_ServiceError, [("code", "string", "never"), ("message", "string", "never"), ]),
     "OADownloadOperatorListDownloadsResult": (_DownloadOperatorListDownloadsResult, [("value", "DownloadPage", "never"), ]),
     "OADownloadOperatorRaiseOperationResult": (_DownloadOperatorRaiseOperationResult, [("value", "OAImported4", "never"), ]),
+    "OADownloadOperatorRestartOperationResult": (_DownloadOperatorRestartOperationResult, [("value", "RestartResult", "never"), ]),
+    "OADownloadOperatorDeletePartialResult": (_DownloadOperatorDeletePartialResult, [("value", "DeletePartialResult", "never"), ]),
 }
 
 
@@ -1987,6 +2523,27 @@ class DownloadOperator:
         finds no provider, or its endpoint answers unknown_service."""
         raise NotImplementedError
 
+    def restart_operation(self, operation_id: str) -> RestartResult:
+        """Start the unit's cancelled or failed downloads again as new jobs in the
+        same owner's scope, each continuing from the proven bytes its
+        predecessor kept. The unit is reached under CancelOperation's id rules.
+        Each successor records abstraction.download/restarted@1 naming the job
+        it continues. Its sources are tried in the order any download's are, the
+        person's download archive first. A cancelled download starts again only
+        through this call. Gated by abstraction.download/operation.restart on
+        resource abstraction.download/operator@1 before any record is read
+        (DL-O5)."""
+        raise NotImplementedError
+
+    def delete_partial(self, operation_id: str) -> DeletePartialResult:
+        """Delete the bytes and checkpoints the unit's ended downloads keep in OA's
+        work folder. A partial beside an application's own destination is the
+        application's and stays. A later RestartOperation starts from the
+        archive or from zero. Gated by abstraction.download/partial.delete on
+        resource abstraction.download/operator@1 before any record is read
+        (DL-O7)."""
+        raise NotImplementedError
+
 
 class DownloadOperatorClient(DownloadOperator):
     """Calls abstraction.download/operator@1 through a transport that exchanges frames."""
@@ -2014,6 +2571,26 @@ class DownloadOperatorClient(DownloadOperator):
         _service_decode(_read_oa_download_operator_raise_operation_arguments, _arguments, 1)
         _payload = _service_response(_service_exchange(self._transport, "abstraction.download/operator@1", "RaiseOperation", _arguments), "abstraction.download/operator@1", "RaiseOperation")
         _result = _service_decode(_read_oa_download_operator_raise_operation_result, _payload, 1)
+        return _result.value
+
+    def restart_operation(self, operation_id: str) -> RestartResult:
+        _service_check("string", operation_id)
+        _args = _DownloadOperatorRestartOperationArguments()
+        _args.operation_id = operation_id
+        _arguments = _service_encode(_write_oa_download_operator_restart_operation_arguments, _args, 1)
+        _service_decode(_read_oa_download_operator_restart_operation_arguments, _arguments, 1)
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.download/operator@1", "RestartOperation", _arguments), "abstraction.download/operator@1", "RestartOperation")
+        _result = _service_decode(_read_oa_download_operator_restart_operation_result, _payload, 1)
+        return _result.value
+
+    def delete_partial(self, operation_id: str) -> DeletePartialResult:
+        _service_check("string", operation_id)
+        _args = _DownloadOperatorDeletePartialArguments()
+        _args.operation_id = operation_id
+        _arguments = _service_encode(_write_oa_download_operator_delete_partial_arguments, _args, 1)
+        _service_decode(_read_oa_download_operator_delete_partial_arguments, _arguments, 1)
+        _payload = _service_response(_service_exchange(self._transport, "abstraction.download/operator@1", "DeletePartial", _arguments), "abstraction.download/operator@1", "DeletePartial")
+        _result = _service_decode(_read_oa_download_operator_delete_partial_result, _payload, 1)
         return _result.value
 
 
@@ -2056,6 +2633,10 @@ class DownloadOperatorDispatcher:
             raise DispatchError("wrong_mode")
         if request.method == "RaiseOperation":
             raise DispatchError("wrong_mode")
+        if request.method == "RestartOperation":
+            raise DispatchError("wrong_mode")
+        if request.method == "DeletePartial":
+            raise DispatchError("wrong_mode")
         raise DispatchError("unknown_method")
 
     def exchange_frame(self, frame, closed=None):
@@ -2075,6 +2656,12 @@ class DownloadOperatorDispatcher:
             if request.method == "RaiseOperation":
                 args = _service_decode(_read_oa_download_operator_raise_operation_arguments, request.arguments, 1)
                 return _service_reply(request, self._invoke_raise_operation(args))
+            if request.method == "RestartOperation":
+                args = _service_decode(_read_oa_download_operator_restart_operation_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_restart_operation(args))
+            if request.method == "DeletePartial":
+                args = _service_decode(_read_oa_download_operator_delete_partial_arguments, request.arguments, 1)
+                return _service_reply(request, self._invoke_delete_partial(args))
             raise DispatchError("unknown_method")
         except (ServiceError, DispatchError, Refusal) as error:
             failure = error
@@ -2102,6 +2689,28 @@ class DownloadOperatorDispatcher:
             _handler_failed("abstraction.download/operator@1", "RaiseOperation")
             raise ServiceError("internal", "handler failed") from None
         payload = _service_result(_DownloadOperatorRaiseOperationResult, _write_oa_download_operator_raise_operation_result, _read_oa_download_operator_raise_operation_result, "OAImported4", result)
+        return payload
+
+    def _invoke_restart_operation(self, args):
+        try:
+            result = self.handler.restart_operation(args.operation_id)
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.download/operator@1", "RestartOperation")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_DownloadOperatorRestartOperationResult, _write_oa_download_operator_restart_operation_result, _read_oa_download_operator_restart_operation_result, "RestartResult", result)
+        return payload
+
+    def _invoke_delete_partial(self, args):
+        try:
+            result = self.handler.delete_partial(args.operation_id)
+        except ServiceError:
+            raise
+        except Exception:
+            _handler_failed("abstraction.download/operator@1", "DeletePartial")
+            raise ServiceError("internal", "handler failed") from None
+        payload = _service_result(_DownloadOperatorDeletePartialResult, _write_oa_download_operator_delete_partial_result, _read_oa_download_operator_delete_partial_result, "DeletePartialResult", result)
         return payload
 
 
@@ -2186,8 +2795,10 @@ def _check_oa_imported4(v, depth, limit):
 _NAMED_IMPORTED["OAImported4"] = (_Imported4, _check_oa_imported4)
 
 _NAMED_RECORDS = {
-    "DownloadRow": (DownloadRow, [("head", "string", "never"), ("group", "bool", "never"), ("application_title", "string", "never"), ("state", "enum", "never"), ("progress", "OAImported1", "never"), ("operations", "i64", "never"), ("complete", "bool", "never"), ("schedule_class", "string", "never"), ("raised", "bool", "never"), ("paused", "bool", "never"), ("cancellation_requested", "bool", "never"), ("bytes_per_second", "i64", "zero"), ("seconds_left", "i64", "zero"), ("waiting", "string", "zero"), ("reason", "string", "zero"), ("label", "string", "absent"), ("failure", "OAImported2", "absent"), ("refusal", "string", "zero"), ("updated_at", "string", "zero"), ("digest", "string", "zero"), ]),
+    "DownloadRow": (DownloadRow, [("head", "string", "never"), ("group", "bool", "never"), ("application_title", "string", "never"), ("state", "enum", "never"), ("progress", "OAImported1", "never"), ("operations", "i64", "never"), ("complete", "bool", "never"), ("schedule_class", "string", "never"), ("raised", "bool", "never"), ("paused", "bool", "never"), ("cancellation_requested", "bool", "never"), ("bytes_per_second", "i64", "zero"), ("seconds_left", "i64", "zero"), ("waiting", "string", "zero"), ("reason", "string", "zero"), ("label", "string", "absent"), ("failure", "OAImported2", "absent"), ("refusal", "string", "zero"), ("updated_at", "string", "zero"), ("digest", "string", "zero"), ("partial_bytes", "i64", "zero"), ("source", "string", "zero"), ]),
     "DownloadPage": (DownloadPage, [("outcome", "enum", "never"), ("rows", "list<DownloadRow>", "never"), ("next", "string", "never"), ("complete", "bool", "never"), ]),
+    "RestartResult": (RestartResult, [("outcome", "enum", "never"), ("operation", "string", "absent"), ("kept_bytes", "i64", "zero"), ("reason", "string", "zero"), ]),
+    "DeletePartialResult": (DeletePartialResult, [("outcome", "enum", "never"), ("freed", "i64", "zero"), ("reason", "string", "zero"), ]),
 }
 
 
@@ -2248,6 +2859,14 @@ def _check_download_row(v, depth=0, limit=_DEPTH_LIMIT):
 
 def _check_download_page(v, depth=0, limit=_DEPTH_LIMIT):
     _named_check("DownloadPage", v, depth, min(limit, _DEPTH_LIMIT))
+
+
+def _check_restart_result(v, depth=0, limit=_DEPTH_LIMIT):
+    _named_check("RestartResult", v, depth, min(limit, _DEPTH_LIMIT))
+
+
+def _check_delete_partial_result(v, depth=0, limit=_DEPTH_LIMIT):
+    _named_check("DeletePartialResult", v, depth, min(limit, _DEPTH_LIMIT))
 
 
 def _decode_download_row_at(data, depth, limit):
@@ -2312,6 +2931,76 @@ def encode_download_page(v):
 
 def decode_download_page(data):
     v, n = _decode_download_page_at(data, 0, _DEPTH_LIMIT)
+    r = _Reader(bytes(data))
+    r.pos = n
+    r.ws()
+    if r.pos != len(r.buf):
+        raise r.refuse("trailing_bytes")
+    return v
+
+
+def _decode_restart_result_at(data, depth, limit):
+    r = _Reader(bytes(data))
+    if depth < 0 or limit < 1:
+        raise r.refuse("depth_exceeded")
+    r.depth = depth
+    r.limit = min(limit, _DEPTH_LIMIT)
+    r.ws()
+    v = _read_restart_result(r)
+    return v, r.pos
+
+
+def _encode_restart_result_at(v, depth):
+    if depth < 0 or depth >= _DEPTH_LIMIT:
+        raise _Reader(b"").refuse("depth_exceeded")
+    _check_restart_result(v, depth, _DEPTH_LIMIT)
+    out = bytearray()
+    _write_restart_result(out, v, depth)
+    _decode_restart_result_at(out, depth, _DEPTH_LIMIT)
+    return bytes(out)
+
+
+def encode_restart_result(v):
+    return _encode_restart_result_at(v, 0) + "\n".encode()
+
+
+def decode_restart_result(data):
+    v, n = _decode_restart_result_at(data, 0, _DEPTH_LIMIT)
+    r = _Reader(bytes(data))
+    r.pos = n
+    r.ws()
+    if r.pos != len(r.buf):
+        raise r.refuse("trailing_bytes")
+    return v
+
+
+def _decode_delete_partial_result_at(data, depth, limit):
+    r = _Reader(bytes(data))
+    if depth < 0 or limit < 1:
+        raise r.refuse("depth_exceeded")
+    r.depth = depth
+    r.limit = min(limit, _DEPTH_LIMIT)
+    r.ws()
+    v = _read_delete_partial_result(r)
+    return v, r.pos
+
+
+def _encode_delete_partial_result_at(v, depth):
+    if depth < 0 or depth >= _DEPTH_LIMIT:
+        raise _Reader(b"").refuse("depth_exceeded")
+    _check_delete_partial_result(v, depth, _DEPTH_LIMIT)
+    out = bytearray()
+    _write_delete_partial_result(out, v, depth)
+    _decode_delete_partial_result_at(out, depth, _DEPTH_LIMIT)
+    return bytes(out)
+
+
+def encode_delete_partial_result(v):
+    return _encode_delete_partial_result_at(v, 0) + "\n".encode()
+
+
+def decode_delete_partial_result(data):
+    v, n = _decode_delete_partial_result_at(data, 0, _DEPTH_LIMIT)
     r = _Reader(bytes(data))
     r.pos = n
     r.ws()

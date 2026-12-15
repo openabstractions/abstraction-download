@@ -34,6 +34,29 @@ inline auto parse_oa_imported0(std::string_view word){return ::abstraction::job:
 using OaImported3 = ::abstraction::job::acceptance::InventoryOutcome;
 inline auto parse_oa_imported3(std::string_view word){return ::abstraction::job::acceptance::parse_inventory_outcome(word);}
 
+inline const std::vector<std::string> kRestartOutcomeNames = {"restarted", "unfinished", "complete", "unsupported", "invalid", "unknown", "forbidden", "unavailable", "app_removed", "not_permitted"};
+inline constexpr std::string_view kRestartOutcomeRestarted = "restarted";
+inline constexpr std::string_view kRestartOutcomeUnfinished = "unfinished";
+inline constexpr std::string_view kRestartOutcomeComplete = "complete";
+inline constexpr std::string_view kRestartOutcomeUnsupported = "unsupported";
+inline constexpr std::string_view kRestartOutcomeInvalid = "invalid";
+inline constexpr std::string_view kRestartOutcomeUnknown = "unknown";
+inline constexpr std::string_view kRestartOutcomeForbidden = "forbidden";
+inline constexpr std::string_view kRestartOutcomeUnavailable = "unavailable";
+inline constexpr std::string_view kRestartOutcomeAppRemoved = "app_removed";
+inline constexpr std::string_view kRestartOutcomeNotPermitted = "not_permitted";
+
+inline const std::vector<std::string> kDeletePartialOutcomeNames = {"deleted", "nothing_kept", "unfinished", "in_use", "unsupported", "invalid", "unknown", "forbidden", "unavailable"};
+inline constexpr std::string_view kDeletePartialOutcomeDeleted = "deleted";
+inline constexpr std::string_view kDeletePartialOutcomeNothingKept = "nothing_kept";
+inline constexpr std::string_view kDeletePartialOutcomeUnfinished = "unfinished";
+inline constexpr std::string_view kDeletePartialOutcomeInUse = "in_use";
+inline constexpr std::string_view kDeletePartialOutcomeUnsupported = "unsupported";
+inline constexpr std::string_view kDeletePartialOutcomeInvalid = "invalid";
+inline constexpr std::string_view kDeletePartialOutcomeUnknown = "unknown";
+inline constexpr std::string_view kDeletePartialOutcomeForbidden = "forbidden";
+inline constexpr std::string_view kDeletePartialOutcomeUnavailable = "unavailable";
+
 inline const std::vector<std::string> kServiceErrorCodeNames = {"handler_error", "invalid_result", "unknown_version", "unknown_service", "unknown_method", "wrong_mode", "internal"};
 inline constexpr std::string_view kServiceErrorCodeHandlerError = "handler_error";
 inline constexpr std::string_view kServiceErrorCodeInvalidResult = "invalid_result";
@@ -220,9 +243,11 @@ inline constexpr bool operator!=(std::string_view name, EndpointDescriptionOutco
 
 inline const std::vector<std::string> kEndpointDescriptionOutcomeNames = {"described", "forbidden", "unavailable", "invalid", "unsupported"};
 
-inline const std::vector<std::string> kResourceActions = {"abstraction.download/operator.read", "abstraction.download/schedule.raise"};
+inline const std::vector<std::string> kResourceActions = {"abstraction.download/operator.read", "abstraction.download/schedule.raise", "abstraction.download/operation.restart", "abstraction.download/partial.delete"};
 
-inline const std::vector<std::string> kRaiseExtensions = {"abstraction.download/raised@1"};
+inline const std::vector<std::string> kRaiseExtensions = {"abstraction.download/raised@1", "abstraction.download/restarted@1"};
+
+inline const std::vector<std::string> kSourceWords = {"archive", "this_pc", "internet", "mixed"};
 
 inline const std::vector<std::string> kRefusalRules = {"scheme", "credential", "redirect", "address", "local_network", "refused_host"};
 
@@ -239,7 +264,9 @@ inline const std::vector<std::string> kRefusalRules = {"scheme", "credential", "
 // and reason its plain words (DL-O4). Refusal is the egress rule from
 // refusal_rules that failed the unit. Updated_at is when the unit last changed:
 // for a unit that ended, when it ended. Digest names the content of a unit that
-// holds one completed download. A row carries no host, locator, credential
+// holds one completed download. Partial_bytes sums the bytes its ended
+// downloads keep in OA's work folder, and source is a source_words word for
+// where its bytes came from (DL-O6). A row carries no host, locator, credential
 // name, path, subject or account.
 struct DownloadRow {
     std::string head;
@@ -262,6 +289,8 @@ struct DownloadRow {
     std::string refusal;
     std::string updated_at;
     std::string digest;
+    std::int64_t partial_bytes = 0;
+    std::string source;
 };
 
 // Rows of every caller scope's units that hold a download, each once at its
@@ -274,6 +303,33 @@ struct DownloadPage {
     std::vector<DownloadRow> rows;
     std::string next;
     bool complete = false;
+};
+
+// restarted carries the successor's head operation id and the bytes it
+// continues from. app_removed means the application that asked for the download
+// was removed, and its work starts no more. not_permitted means the
+// application's permission to download is off; reason says which permission and
+// where the person turns it on. reason is display-grade text, never a path.
+// unfinished means a download in the unit has not ended: resume or raise it
+// instead. complete means every download in the unit was delivered. unsupported
+// means the unit holds no download.
+struct RestartResult {
+    std::string outcome;
+    std::string operation;
+    std::int64_t kept_bytes = 0;
+    std::string reason;
+};
+
+// deleted carries the bytes removed. reason is display-grade text, never a
+// path: on forbidden it names where the person can act. nothing_kept means the
+// unit's ended downloads keep no bytes in OA's work folder. unfinished means a
+// download in the unit has not ended: cancel it first. in_use means a live
+// download is reading those bytes (DL-R28) or the archive writer is copying
+// them.
+struct DeletePartialResult {
+    std::string outcome;
+    std::int64_t freed = 0;
+    std::string reason;
 };
 
 // The one refusal record every OA service carries beside a refusing outcome
@@ -510,6 +566,14 @@ struct OADownloadOperatorRaiseOperationArguments {
     std::string operation_id;
 };
 
+struct OADownloadOperatorRestartOperationArguments {
+    std::string operation_id;
+};
+
+struct OADownloadOperatorDeletePartialArguments {
+    std::string operation_id;
+};
+
 struct OAServiceFrame {
     std::int32_t version = 0;
     std::string service;
@@ -538,8 +602,18 @@ struct OADownloadOperatorListDownloadsResult {
 struct OADownloadOperatorRaiseOperationResult {
     ::abstraction::job::acceptance::OperatorIntent value;
 };
+
+struct OADownloadOperatorRestartOperationResult {
+    RestartResult value;
+};
+
+struct OADownloadOperatorDeletePartialResult {
+    DeletePartialResult value;
+};
 inline void enc_download_row(std::string&, const DownloadRow&, int);
 inline void enc_download_page(std::string&, const DownloadPage&, int);
+inline void enc_restart_result(std::string&, const RestartResult&, int);
+inline void enc_delete_partial_result(std::string&, const DeletePartialResult&, int);
 inline void enc_endpoint_refusal_detail(std::string&, const EndpointRefusalDetail&, int);
 inline void enc_endpoint_producer_check(std::string&, const EndpointProducerCheck&, int);
 inline void enc_endpoint_service_state(std::string&, const EndpointServiceState&, int);
@@ -547,11 +621,15 @@ inline void enc_endpoint_description(std::string&, const EndpointDescription&, i
 inline void enc_endpoint_description_result(std::string&, const EndpointDescriptionResult&, int);
 inline void enc_oa_download_operator_list_downloads_arguments(std::string&, const OADownloadOperatorListDownloadsArguments&, int);
 inline void enc_oa_download_operator_raise_operation_arguments(std::string&, const OADownloadOperatorRaiseOperationArguments&, int);
+inline void enc_oa_download_operator_restart_operation_arguments(std::string&, const OADownloadOperatorRestartOperationArguments&, int);
+inline void enc_oa_download_operator_delete_partial_arguments(std::string&, const OADownloadOperatorDeletePartialArguments&, int);
 inline void enc_oa_service_frame(std::string&, const OAServiceFrame&, int);
 inline void enc_oa_service_reply(std::string&, const OAServiceReply&, int);
 inline void enc_oa_service_error(std::string&, const OAServiceError&, int);
 inline void enc_oa_download_operator_list_downloads_result(std::string&, const OADownloadOperatorListDownloadsResult&, int);
 inline void enc_oa_download_operator_raise_operation_result(std::string&, const OADownloadOperatorRaiseOperationResult&, int);
+inline void enc_oa_download_operator_restart_operation_result(std::string&, const OADownloadOperatorRestartOperationResult&, int);
+inline void enc_oa_download_operator_delete_partial_result(std::string&, const OADownloadOperatorDeletePartialResult&, int);
 
 inline void enc_download_row(std::string& out, const DownloadRow& v, int depth) {
     if (const auto n = static_cast<std::uint64_t>(v.head.size()); n < 1ULL || n > 256ULL) throw Refusal("bad_value",0);
@@ -568,6 +646,8 @@ inline void enc_download_row(std::string& out, const DownloadRow& v, int depth) 
     if (const auto n = static_cast<std::uint64_t>(v.refusal.size()); n > 32ULL) throw Refusal("bad_value",0);
     if (const auto n = static_cast<std::uint64_t>(v.digest.size()); n > 135ULL) throw Refusal("bad_value",0);
     for (const char ch : v.digest) { const auto c = static_cast<unsigned char>(ch); if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == ':' || c == '_' || c == '.' || c == '-')) throw Refusal("bad_value",0); }
+    if (v.partial_bytes < 0LL || v.partial_bytes > 9223372036854775807LL) throw Refusal("bad_value",0);
+    if (const auto n = static_cast<std::uint64_t>(v.source.size()); n > 16ULL) throw Refusal("bad_value",0);
     if (wire_name(v.state).empty()) throw Refusal("bad_enum", 0);
     out += '{';
     out += '\n';
@@ -707,6 +787,22 @@ inline void enc_download_row(std::string& out, const DownloadRow& v, int depth) 
         out += ": ";
         esc(out, v.digest);
     }
+    if (v.partial_bytes != 0) {
+        out += ',';
+        out += '\n';
+        pad(out, depth + 1);
+        esc(out, "partial_bytes");
+        out += ": ";
+        num(out, v.partial_bytes);
+    }
+    if (!v.source.empty()) {
+        out += ',';
+        out += '\n';
+        pad(out, depth + 1);
+        esc(out, "source");
+        out += ": ";
+        esc(out, v.source);
+    }
     out += '\n';
     pad(out, depth);
     out += '}';
@@ -740,6 +836,78 @@ inline void enc_download_page(std::string& out, const DownloadPage& v, int depth
     esc(out, "complete");
     out += ": ";
     out += v.complete ? "true" : "false";
+    out += '\n';
+    pad(out, depth);
+    out += '}';
+}
+
+inline void enc_restart_result(std::string& out, const RestartResult& v, int depth) {
+    if (const auto n = static_cast<std::uint64_t>(v.operation.size()); n != 0 && (n < 1ULL || n > 256ULL)) throw Refusal("bad_value",0);
+    for (std::size_t i = 0; i < v.operation.size(); ++i) { const auto c = static_cast<unsigned char>(v.operation[i]); if (c < 0x20 || c == 0x7f || (c == 0xc2 && i + 1 < v.operation.size() && static_cast<unsigned char>(v.operation[i + 1]) <= 0x9f)) throw Refusal("bad_value",0); }
+    if (v.kept_bytes < 0LL || v.kept_bytes > 9223372036854775807LL) throw Refusal("bad_value",0);
+    if (const auto n = static_cast<std::uint64_t>(v.reason.size()); n > 200ULL) throw Refusal("bad_value",0);
+    for (std::size_t i = 0; i < v.reason.size(); ++i) { const auto c = static_cast<unsigned char>(v.reason[i]); if (c < 0x20 || c == 0x7f || (c == 0xc2 && i + 1 < v.reason.size() && static_cast<unsigned char>(v.reason[i + 1]) <= 0x9f)) throw Refusal("bad_value",0); }
+    out += '{';
+    out += '\n';
+    pad(out, depth + 1);
+    esc(out, "outcome");
+    out += ": ";
+    esc(out, v.outcome);
+    if (!v.operation.empty()) {
+        out += ',';
+        out += '\n';
+        pad(out, depth + 1);
+        esc(out, "operation");
+        out += ": ";
+        esc(out, v.operation);
+    }
+    if (v.kept_bytes != 0) {
+        out += ',';
+        out += '\n';
+        pad(out, depth + 1);
+        esc(out, "kept_bytes");
+        out += ": ";
+        num(out, v.kept_bytes);
+    }
+    if (!v.reason.empty()) {
+        out += ',';
+        out += '\n';
+        pad(out, depth + 1);
+        esc(out, "reason");
+        out += ": ";
+        esc(out, v.reason);
+    }
+    out += '\n';
+    pad(out, depth);
+    out += '}';
+}
+
+inline void enc_delete_partial_result(std::string& out, const DeletePartialResult& v, int depth) {
+    if (v.freed < 0LL || v.freed > 9223372036854775807LL) throw Refusal("bad_value",0);
+    if (const auto n = static_cast<std::uint64_t>(v.reason.size()); n > 200ULL) throw Refusal("bad_value",0);
+    for (std::size_t i = 0; i < v.reason.size(); ++i) { const auto c = static_cast<unsigned char>(v.reason[i]); if (c < 0x20 || c == 0x7f || (c == 0xc2 && i + 1 < v.reason.size() && static_cast<unsigned char>(v.reason[i + 1]) <= 0x9f)) throw Refusal("bad_value",0); }
+    out += '{';
+    out += '\n';
+    pad(out, depth + 1);
+    esc(out, "outcome");
+    out += ": ";
+    esc(out, v.outcome);
+    if (v.freed != 0) {
+        out += ',';
+        out += '\n';
+        pad(out, depth + 1);
+        esc(out, "freed");
+        out += ": ";
+        num(out, v.freed);
+    }
+    if (!v.reason.empty()) {
+        out += ',';
+        out += '\n';
+        pad(out, depth + 1);
+        esc(out, "reason");
+        out += ": ";
+        esc(out, v.reason);
+    }
     out += '\n';
     pad(out, depth);
     out += '}';
@@ -1033,6 +1201,34 @@ inline void enc_oa_download_operator_raise_operation_arguments(std::string& out,
     out += '}';
 }
 
+inline void enc_oa_download_operator_restart_operation_arguments(std::string& out, const OADownloadOperatorRestartOperationArguments& v, int depth) {
+    if (const auto n = static_cast<std::uint64_t>(v.operation_id.size()); n < 1ULL || n > 256ULL) throw Refusal("bad_value",0);
+    for (std::size_t i = 0; i < v.operation_id.size(); ++i) { const auto c = static_cast<unsigned char>(v.operation_id[i]); if (c < 0x20 || c == 0x7f || (c == 0xc2 && i + 1 < v.operation_id.size() && static_cast<unsigned char>(v.operation_id[i + 1]) <= 0x9f)) throw Refusal("bad_value",0); }
+    out += '{';
+    out += '\n';
+    pad(out, depth + 1);
+    esc(out, "operation_id");
+    out += ": ";
+    esc(out, v.operation_id);
+    out += '\n';
+    pad(out, depth);
+    out += '}';
+}
+
+inline void enc_oa_download_operator_delete_partial_arguments(std::string& out, const OADownloadOperatorDeletePartialArguments& v, int depth) {
+    if (const auto n = static_cast<std::uint64_t>(v.operation_id.size()); n < 1ULL || n > 256ULL) throw Refusal("bad_value",0);
+    for (std::size_t i = 0; i < v.operation_id.size(); ++i) { const auto c = static_cast<unsigned char>(v.operation_id[i]); if (c < 0x20 || c == 0x7f || (c == 0xc2 && i + 1 < v.operation_id.size() && static_cast<unsigned char>(v.operation_id[i + 1]) <= 0x9f)) throw Refusal("bad_value",0); }
+    out += '{';
+    out += '\n';
+    pad(out, depth + 1);
+    esc(out, "operation_id");
+    out += ": ";
+    esc(out, v.operation_id);
+    out += '\n';
+    pad(out, depth);
+    out += '}';
+}
+
 inline void enc_oa_service_frame(std::string& out, const OAServiceFrame& v, int depth) {
     out += '{';
     out += '\n';
@@ -1144,6 +1340,30 @@ inline void enc_oa_download_operator_raise_operation_result(std::string& out, co
     esc(out, "value");
     out += ": ";
     enc_oa_imported4(out, v.value, depth + 1);
+    out += '\n';
+    pad(out, depth);
+    out += '}';
+}
+
+inline void enc_oa_download_operator_restart_operation_result(std::string& out, const OADownloadOperatorRestartOperationResult& v, int depth) {
+    out += '{';
+    out += '\n';
+    pad(out, depth + 1);
+    esc(out, "value");
+    out += ": ";
+    enc_restart_result(out, v.value, depth + 1);
+    out += '\n';
+    pad(out, depth);
+    out += '}';
+}
+
+inline void enc_oa_download_operator_delete_partial_result(std::string& out, const OADownloadOperatorDeletePartialResult& v, int depth) {
+    out += '{';
+    out += '\n';
+    pad(out, depth + 1);
+    esc(out, "value");
+    out += ": ";
+    enc_delete_partial_result(out, v.value, depth + 1);
     out += '\n';
     pad(out, depth);
     out += '}';
@@ -1600,6 +1820,8 @@ inline void check_encoded_size(const Reader& r, std::size_t limit) {
 
 inline DownloadRow decode_download_row(Reader& r);
 inline DownloadPage decode_download_page(Reader& r);
+inline RestartResult decode_restart_result(Reader& r);
+inline DeletePartialResult decode_delete_partial_result(Reader& r);
 inline EndpointRefusalDetail decode_endpoint_refusal_detail(Reader& r);
 inline EndpointProducerCheck decode_endpoint_producer_check(Reader& r);
 inline EndpointServiceState decode_endpoint_service_state(Reader& r);
@@ -1607,11 +1829,15 @@ inline EndpointDescription decode_endpoint_description(Reader& r);
 inline EndpointDescriptionResult decode_endpoint_description_result(Reader& r);
 inline OADownloadOperatorListDownloadsArguments decode_oa_download_operator_list_downloads_arguments(Reader& r);
 inline OADownloadOperatorRaiseOperationArguments decode_oa_download_operator_raise_operation_arguments(Reader& r);
+inline OADownloadOperatorRestartOperationArguments decode_oa_download_operator_restart_operation_arguments(Reader& r);
+inline OADownloadOperatorDeletePartialArguments decode_oa_download_operator_delete_partial_arguments(Reader& r);
 inline OAServiceFrame decode_oa_service_frame(Reader& r);
 inline OAServiceReply decode_oa_service_reply(Reader& r);
 inline OAServiceError decode_oa_service_error(Reader& r);
 inline OADownloadOperatorListDownloadsResult decode_oa_download_operator_list_downloads_result(Reader& r);
 inline OADownloadOperatorRaiseOperationResult decode_oa_download_operator_raise_operation_result(Reader& r);
+inline OADownloadOperatorRestartOperationResult decode_oa_download_operator_restart_operation_result(Reader& r);
+inline OADownloadOperatorDeletePartialResult decode_oa_download_operator_delete_partial_result(Reader& r);
 
 inline DownloadRow decode_download_row(Reader& r) {
     if (r.at() != '{') r.refuse("wrong_type");
@@ -1710,6 +1936,14 @@ inline DownloadRow decode_download_row(Reader& r) {
                 if (seen & 524288u) r.refuse("duplicate_field");
                 seen |= 524288u;
                 v.digest = r.str();
+            } else if (key == "partial_bytes") {
+                if (seen & 1048576u) r.refuse("duplicate_field");
+                seen |= 1048576u;
+                v.partial_bytes = r.integer(INT64_MIN, INT64_MAX);
+            } else if (key == "source") {
+                if (seen & 2097152u) r.refuse("duplicate_field");
+                seen |= 2097152u;
+                v.source = r.str();
             } else {
                 r.refuse("unknown_field");
             }
@@ -1736,6 +1970,8 @@ inline DownloadRow decode_download_row(Reader& r) {
     if (const auto n = static_cast<std::uint64_t>(v.refusal.size()); n > 32ULL) r.refuse("bad_value");
     if (const auto n = static_cast<std::uint64_t>(v.digest.size()); n > 135ULL) r.refuse("bad_value");
     for (const char ch : v.digest) { const auto c = static_cast<unsigned char>(ch); if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == ':' || c == '_' || c == '.' || c == '-')) r.refuse("bad_value"); }
+    if (v.partial_bytes < 0LL || v.partial_bytes > 9223372036854775807LL) r.refuse("bad_value");
+    if (const auto n = static_cast<std::uint64_t>(v.source.size()); n > 16ULL) r.refuse("bad_value");
     if (wire_state) {
         const auto parsed = parse_oa_imported0(*wire_state);
         if (!parsed) r.refuse("bad_enum");
@@ -1796,6 +2032,104 @@ inline DownloadPage decode_download_page(Reader& r) {
         if (!parsed) r.refuse("bad_enum");
         v.outcome = *parsed;
     }
+    return v;
+}
+
+inline RestartResult decode_restart_result(Reader& r) {
+    if (r.at() != '{') r.refuse("wrong_type");
+    r.enter();
+    ++r.pos;
+    RestartResult v;
+    std::uint32_t seen = 0;
+    r.skip_ws();
+    if (r.at() != '}') {
+        for (;;) {
+            r.skip_ws();
+            if (r.at() != '"') r.refuse("malformed");
+            const std::string key = r.str();
+            r.skip_ws();
+            if (r.at() != ':') r.refuse("malformed");
+            ++r.pos;
+            r.skip_ws();
+            if (key == "outcome") {
+                if (seen & 1u) r.refuse("duplicate_field");
+                seen |= 1u;
+                v.outcome = r.str();
+            } else if (key == "operation") {
+                if (seen & 2u) r.refuse("duplicate_field");
+                seen |= 2u;
+                v.operation = r.str();
+            } else if (key == "kept_bytes") {
+                if (seen & 4u) r.refuse("duplicate_field");
+                seen |= 4u;
+                v.kept_bytes = r.integer(INT64_MIN, INT64_MAX);
+            } else if (key == "reason") {
+                if (seen & 8u) r.refuse("duplicate_field");
+                seen |= 8u;
+                v.reason = r.str();
+            } else {
+                r.refuse("unknown_field");
+            }
+            r.skip_ws();
+            if (r.at() != ',') break;
+            ++r.pos;
+        }
+    }
+    if (r.at() != '}') r.refuse("malformed");
+    ++r.pos;
+    --r.depth;
+    if ((seen & 1u) != 1u) r.refuse("missing_field");
+    if (const auto n = static_cast<std::uint64_t>(v.operation.size()); n != 0 && (n < 1ULL || n > 256ULL)) r.refuse("bad_value");
+    for (std::size_t i = 0; i < v.operation.size(); ++i) { const auto c = static_cast<unsigned char>(v.operation[i]); if (c < 0x20 || c == 0x7f || (c == 0xc2 && i + 1 < v.operation.size() && static_cast<unsigned char>(v.operation[i + 1]) <= 0x9f)) r.refuse("bad_value"); }
+    if (v.kept_bytes < 0LL || v.kept_bytes > 9223372036854775807LL) r.refuse("bad_value");
+    if (const auto n = static_cast<std::uint64_t>(v.reason.size()); n > 200ULL) r.refuse("bad_value");
+    for (std::size_t i = 0; i < v.reason.size(); ++i) { const auto c = static_cast<unsigned char>(v.reason[i]); if (c < 0x20 || c == 0x7f || (c == 0xc2 && i + 1 < v.reason.size() && static_cast<unsigned char>(v.reason[i + 1]) <= 0x9f)) r.refuse("bad_value"); }
+    return v;
+}
+
+inline DeletePartialResult decode_delete_partial_result(Reader& r) {
+    if (r.at() != '{') r.refuse("wrong_type");
+    r.enter();
+    ++r.pos;
+    DeletePartialResult v;
+    std::uint32_t seen = 0;
+    r.skip_ws();
+    if (r.at() != '}') {
+        for (;;) {
+            r.skip_ws();
+            if (r.at() != '"') r.refuse("malformed");
+            const std::string key = r.str();
+            r.skip_ws();
+            if (r.at() != ':') r.refuse("malformed");
+            ++r.pos;
+            r.skip_ws();
+            if (key == "outcome") {
+                if (seen & 1u) r.refuse("duplicate_field");
+                seen |= 1u;
+                v.outcome = r.str();
+            } else if (key == "freed") {
+                if (seen & 2u) r.refuse("duplicate_field");
+                seen |= 2u;
+                v.freed = r.integer(INT64_MIN, INT64_MAX);
+            } else if (key == "reason") {
+                if (seen & 4u) r.refuse("duplicate_field");
+                seen |= 4u;
+                v.reason = r.str();
+            } else {
+                r.refuse("unknown_field");
+            }
+            r.skip_ws();
+            if (r.at() != ',') break;
+            ++r.pos;
+        }
+    }
+    if (r.at() != '}') r.refuse("malformed");
+    ++r.pos;
+    --r.depth;
+    if ((seen & 1u) != 1u) r.refuse("missing_field");
+    if (v.freed < 0LL || v.freed > 9223372036854775807LL) r.refuse("bad_value");
+    if (const auto n = static_cast<std::uint64_t>(v.reason.size()); n > 200ULL) r.refuse("bad_value");
+    for (std::size_t i = 0; i < v.reason.size(); ++i) { const auto c = static_cast<unsigned char>(v.reason[i]); if (c < 0x20 || c == 0x7f || (c == 0xc2 && i + 1 < v.reason.size() && static_cast<unsigned char>(v.reason[i + 1]) <= 0x9f)) r.refuse("bad_value"); }
     return v;
 }
 
@@ -2215,6 +2549,80 @@ inline OADownloadOperatorRaiseOperationArguments decode_oa_download_operator_rai
     return v;
 }
 
+inline OADownloadOperatorRestartOperationArguments decode_oa_download_operator_restart_operation_arguments(Reader& r) {
+    if (r.at() != '{') r.refuse("wrong_type");
+    r.enter();
+    ++r.pos;
+    OADownloadOperatorRestartOperationArguments v;
+    std::uint32_t seen = 0;
+    r.skip_ws();
+    if (r.at() != '}') {
+        for (;;) {
+            r.skip_ws();
+            if (r.at() != '"') r.refuse("malformed");
+            const std::string key = r.str();
+            r.skip_ws();
+            if (r.at() != ':') r.refuse("malformed");
+            ++r.pos;
+            r.skip_ws();
+            if (key == "operation_id") {
+                if (seen & 1u) r.refuse("duplicate_field");
+                seen |= 1u;
+                v.operation_id = r.str();
+            } else {
+                r.refuse("unknown_field");
+            }
+            r.skip_ws();
+            if (r.at() != ',') break;
+            ++r.pos;
+        }
+    }
+    if (r.at() != '}') r.refuse("malformed");
+    ++r.pos;
+    --r.depth;
+    if ((seen & 1u) != 1u) r.refuse("missing_field");
+    if (const auto n = static_cast<std::uint64_t>(v.operation_id.size()); n < 1ULL || n > 256ULL) r.refuse("bad_value");
+    for (std::size_t i = 0; i < v.operation_id.size(); ++i) { const auto c = static_cast<unsigned char>(v.operation_id[i]); if (c < 0x20 || c == 0x7f || (c == 0xc2 && i + 1 < v.operation_id.size() && static_cast<unsigned char>(v.operation_id[i + 1]) <= 0x9f)) r.refuse("bad_value"); }
+    return v;
+}
+
+inline OADownloadOperatorDeletePartialArguments decode_oa_download_operator_delete_partial_arguments(Reader& r) {
+    if (r.at() != '{') r.refuse("wrong_type");
+    r.enter();
+    ++r.pos;
+    OADownloadOperatorDeletePartialArguments v;
+    std::uint32_t seen = 0;
+    r.skip_ws();
+    if (r.at() != '}') {
+        for (;;) {
+            r.skip_ws();
+            if (r.at() != '"') r.refuse("malformed");
+            const std::string key = r.str();
+            r.skip_ws();
+            if (r.at() != ':') r.refuse("malformed");
+            ++r.pos;
+            r.skip_ws();
+            if (key == "operation_id") {
+                if (seen & 1u) r.refuse("duplicate_field");
+                seen |= 1u;
+                v.operation_id = r.str();
+            } else {
+                r.refuse("unknown_field");
+            }
+            r.skip_ws();
+            if (r.at() != ',') break;
+            ++r.pos;
+        }
+    }
+    if (r.at() != '}') r.refuse("malformed");
+    ++r.pos;
+    --r.depth;
+    if ((seen & 1u) != 1u) r.refuse("missing_field");
+    if (const auto n = static_cast<std::uint64_t>(v.operation_id.size()); n < 1ULL || n > 256ULL) r.refuse("bad_value");
+    for (std::size_t i = 0; i < v.operation_id.size(); ++i) { const auto c = static_cast<unsigned char>(v.operation_id[i]); if (c < 0x20 || c == 0x7f || (c == 0xc2 && i + 1 < v.operation_id.size() && static_cast<unsigned char>(v.operation_id[i + 1]) <= 0x9f)) r.refuse("bad_value"); }
+    return v;
+}
+
 inline OAServiceFrame decode_oa_service_frame(Reader& r) {
     if (r.at() != '{') r.refuse("wrong_type");
     r.enter();
@@ -2426,6 +2834,76 @@ inline OADownloadOperatorRaiseOperationResult decode_oa_download_operator_raise_
     return v;
 }
 
+inline OADownloadOperatorRestartOperationResult decode_oa_download_operator_restart_operation_result(Reader& r) {
+    if (r.at() != '{') r.refuse("wrong_type");
+    r.enter();
+    ++r.pos;
+    OADownloadOperatorRestartOperationResult v;
+    std::uint32_t seen = 0;
+    r.skip_ws();
+    if (r.at() != '}') {
+        for (;;) {
+            r.skip_ws();
+            if (r.at() != '"') r.refuse("malformed");
+            const std::string key = r.str();
+            r.skip_ws();
+            if (r.at() != ':') r.refuse("malformed");
+            ++r.pos;
+            r.skip_ws();
+            if (key == "value") {
+                if (seen & 1u) r.refuse("duplicate_field");
+                seen |= 1u;
+                v.value = decode_restart_result(r);
+            } else {
+                r.refuse("unknown_field");
+            }
+            r.skip_ws();
+            if (r.at() != ',') break;
+            ++r.pos;
+        }
+    }
+    if (r.at() != '}') r.refuse("malformed");
+    ++r.pos;
+    --r.depth;
+    if ((seen & 1u) != 1u) r.refuse("missing_field");
+    return v;
+}
+
+inline OADownloadOperatorDeletePartialResult decode_oa_download_operator_delete_partial_result(Reader& r) {
+    if (r.at() != '{') r.refuse("wrong_type");
+    r.enter();
+    ++r.pos;
+    OADownloadOperatorDeletePartialResult v;
+    std::uint32_t seen = 0;
+    r.skip_ws();
+    if (r.at() != '}') {
+        for (;;) {
+            r.skip_ws();
+            if (r.at() != '"') r.refuse("malformed");
+            const std::string key = r.str();
+            r.skip_ws();
+            if (r.at() != ':') r.refuse("malformed");
+            ++r.pos;
+            r.skip_ws();
+            if (key == "value") {
+                if (seen & 1u) r.refuse("duplicate_field");
+                seen |= 1u;
+                v.value = decode_delete_partial_result(r);
+            } else {
+                r.refuse("unknown_field");
+            }
+            r.skip_ws();
+            if (r.at() != ',') break;
+            ++r.pos;
+        }
+    }
+    if (r.at() != '}') r.refuse("malformed");
+    ++r.pos;
+    --r.depth;
+    if ((seen & 1u) != 1u) r.refuse("missing_field");
+    return v;
+}
+
 }  // namespace detail
 
 inline DownloadPage decode(std::string_view data) {
@@ -2467,6 +2945,36 @@ template <> inline DownloadPage from_json<DownloadPage>(std::string_view data) {
     detail::Reader r{data};
     r.skip_ws();
     DownloadPage v = detail::decode_download_page(r);
+    r.skip_ws();
+    if (r.pos < r.buf.size()) r.refuse("trailing_bytes");
+    return v;
+}
+
+inline std::string to_json(const RestartResult& v) {
+    std::string out;
+    detail::enc_restart_result(out, v, 0);
+    return out;
+}
+
+template <> inline RestartResult from_json<RestartResult>(std::string_view data) {
+    detail::Reader r{data};
+    r.skip_ws();
+    RestartResult v = detail::decode_restart_result(r);
+    r.skip_ws();
+    if (r.pos < r.buf.size()) r.refuse("trailing_bytes");
+    return v;
+}
+
+inline std::string to_json(const DeletePartialResult& v) {
+    std::string out;
+    detail::enc_delete_partial_result(out, v, 0);
+    return out;
+}
+
+template <> inline DeletePartialResult from_json<DeletePartialResult>(std::string_view data) {
+    detail::Reader r{data};
+    r.skip_ws();
+    DeletePartialResult v = detail::decode_delete_partial_result(r);
     r.skip_ws();
     if (r.pos < r.buf.size()) r.refuse("trailing_bytes");
     return v;
@@ -2669,6 +3177,8 @@ template<class... Services>std::string describe_endpoint(std::string_view frame,
 struct DownloadOperator{virtual ~DownloadOperator()=default;
 virtual DownloadPage list_downloads(const std::string& cursor,const std::int64_t& limit)=0;
 virtual ::abstraction::job::acceptance::OperatorIntent raise_operation(const std::string& operation_id)=0;
+virtual RestartResult restart_operation(const std::string& operation_id)=0;
+virtual DeletePartialResult delete_partial(const std::string& operation_id)=0;
 };
 template<class Transport>struct DownloadOperatorClient:DownloadOperator{Transport& transport_;explicit DownloadOperatorClient(Transport&t):transport_(t){}
 DownloadPage list_downloads(const std::string& cursor,const std::int64_t& limit)override{detail::OADownloadOperatorListDownloadsArguments args;
@@ -2684,6 +3194,18 @@ detail::OAServiceFrame v;v.version=1;v.service="abstraction.download/operator@1"
 auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_download_operator_raise_operation_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
 return result.value;
 }
+RestartResult restart_operation(const std::string& operation_id)override{detail::OADownloadOperatorRestartOperationArguments args;
+args.operation_id=operation_id;
+detail::OAServiceFrame v;v.version=1;v.service="abstraction.download/operator@1";v.method="RestartOperation";detail::enc_oa_download_operator_restart_operation_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_download_operator_restart_operation_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+return result.value;
+}
+DeletePartialResult delete_partial(const std::string& operation_id)override{detail::OADownloadOperatorDeletePartialArguments args;
+args.operation_id=operation_id;
+detail::OAServiceFrame v;v.version=1;v.service="abstraction.download/operator@1";v.method="DeletePartial";detail::enc_oa_download_operator_delete_partial_arguments(v.arguments,args,1);std::string frame;detail::enc_oa_service_frame(frame,v,0);detail::service_payload(frame);
+auto response=detail::exchange_service_frame(transport_,frame,v,0);auto payload=detail::service_response(response,v.service,v.method);detail::Reader r{payload};r.depth=1;r.skip_ws();auto result=detail::decode_oa_download_operator_delete_partial_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");
+return result.value;
+}
 };
 struct DownloadOperatorService{inline static constexpr std::string_view kWireName="abstraction.download/operator@1";inline static constexpr std::string_view kCapability="abstraction.download";template<class Transport>using Client=DownloadOperatorClient<Transport>;};
 struct DownloadOperatorDispatcher:FrameWriter,FrameExchanger{DownloadOperator&handler;explicit DownloadOperatorDispatcher(DownloadOperator&h):handler(h){}
@@ -2691,12 +3213,16 @@ struct DownloadOperatorDispatcher:FrameWriter,FrameExchanger{DownloadOperator&ha
 template<class H,class=decltype(static_cast<DownloadOperator&>(*static_cast<H*>(nullptr)))>explicit DownloadOperatorDispatcher(H&h):handler(h),ready_self_(&h),ready_hook_(detail::ready_hook<H>(0)),metadata_hook_(detail::metadata_hook<H>(0)){}
 // This dispatcher's service as abstraction.facade/endpoint@1 Describe lists it.
 DescribedService describe_service()const{DescribedService s{"abstraction.download/operator@1",true,std::string()};if(ready_hook_){s.ready=ready_hook_(ready_self_,s.why);if(s.ready)s.why.clear();}return s;}
-std::string describe_service_definition_hash()const{return "sha256:df3423f418a6f39eb5448c92fae2d98095d3adab02a94242c0e3c2eafb8f5c2f";}
+std::string describe_service_definition_hash()const{return "sha256:c53f20b5af99242721c65a863657998676c46a6eaf30b9762d3cb1fe9bdeaef8";}
 std::pair<std::vector<std::string>,std::map<std::string,std::string>> describe_service_metadata()const{if(metadata_hook_)return metadata_hook_(ready_self_);return {};}
 void write_frame(std::string_view frame)override{auto v=detail::service_payload(frame);if(v.service!="abstraction.download/operator@1")throw DispatchError("unknown_service");
 if(v.method=="ListDownloads"){
 throw DispatchError("wrong_mode");}
 if(v.method=="RaiseOperation"){
+throw DispatchError("wrong_mode");}
+if(v.method=="RestartOperation"){
+throw DispatchError("wrong_mode");}
+if(v.method=="DeletePartial"){
 throw DispatchError("wrong_mode");}
 throw DispatchError("unknown_method");}
 std::string exchange_frame(std::string_view frame)override{return exchange_frame(frame,nullptr);}
@@ -2710,6 +3236,10 @@ if(v.method=="ListDownloads"){
 detail::Reader r{v.arguments};r.depth=1;r.skip_ws();auto args=detail::decode_oa_download_operator_list_downloads_arguments(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");auto payload=invoke_list_downloads(args);return detail::service_reply(v,payload);}
 if(v.method=="RaiseOperation"){
 detail::Reader r{v.arguments};r.depth=1;r.skip_ws();auto args=detail::decode_oa_download_operator_raise_operation_arguments(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");auto payload=invoke_raise_operation(args);return detail::service_reply(v,payload);}
+if(v.method=="RestartOperation"){
+detail::Reader r{v.arguments};r.depth=1;r.skip_ws();auto args=detail::decode_oa_download_operator_restart_operation_arguments(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");auto payload=invoke_restart_operation(args);return detail::service_reply(v,payload);}
+if(v.method=="DeletePartial"){
+detail::Reader r{v.arguments};r.depth=1;r.skip_ws();auto args=detail::decode_oa_download_operator_delete_partial_arguments(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");auto payload=invoke_delete_partial(args);return detail::service_reply(v,payload);}
 throw ServiceError("unknown_method","");}catch(const ServiceError&e){return detail::service_reply(v,"",&e);}catch(const Refusal&e){ServiceError error(e.word,"");return detail::service_reply(v,"",&error);}
 }
 private:
@@ -2733,6 +3263,28 @@ try{
 detail::OADownloadOperatorRaiseOperationResult value;
 value.value=result;
 Raw payload;detail::enc_oa_download_operator_raise_operation_result(payload,value,1);detail::Reader r{payload};r.depth=1;r.skip_ws();detail::decode_oa_download_operator_raise_operation_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");return payload;
+}catch(...){throw ServiceError("invalid_result","");}
+}
+Raw invoke_restart_operation(const detail::OADownloadOperatorRestartOperationArguments&args){
+RestartResult result{};
+try{
+result=handler.restart_operation(args.operation_id);
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
+try{
+detail::OADownloadOperatorRestartOperationResult value;
+value.value=result;
+Raw payload;detail::enc_oa_download_operator_restart_operation_result(payload,value,1);detail::Reader r{payload};r.depth=1;r.skip_ws();detail::decode_oa_download_operator_restart_operation_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");return payload;
+}catch(...){throw ServiceError("invalid_result","");}
+}
+Raw invoke_delete_partial(const detail::OADownloadOperatorDeletePartialArguments&args){
+DeletePartialResult result{};
+try{
+result=handler.delete_partial(args.operation_id);
+}catch(const ServiceError&){throw;}catch(...){throw ServiceError("internal","handler failed");}
+try{
+detail::OADownloadOperatorDeletePartialResult value;
+value.value=result;
+Raw payload;detail::enc_oa_download_operator_delete_partial_result(payload,value,1);detail::Reader r{payload};r.depth=1;r.skip_ws();detail::decode_oa_download_operator_delete_partial_result(r);r.skip_ws();if(r.pos!=r.buf.size())r.refuse("trailing_bytes");return payload;
 }catch(...){throw ServiceError("invalid_result","");}
 }
 private:
@@ -2769,6 +3321,20 @@ inline std::string encode_download_page_at(const DownloadPage& v,int depth){deta
 }  // namespace detail
 inline std::string encode_download_page(const DownloadPage& v){return detail::encode_download_page_at(v,0)+"\n";}
 inline DownloadPage decode_download_page(std::string_view in){std::size_t n=0;auto v=detail::decode_download_page_at(in,0,64,n);detail::Reader r{in};r.pos=n;r.skip_ws();if(r.pos!=in.size())r.refuse("trailing_bytes");return v;}
+
+namespace detail {
+inline RestartResult decode_restart_result_at(std::string_view in,int depth,int limit,std::size_t& consumed){detail::Reader r{in};if(depth<0||limit<1)r.refuse("depth_exceeded");r.depth=depth;r.limit=limit<64?limit:64;r.skip_ws();auto v=detail::decode_restart_result(r);consumed=r.pos;return v;}
+inline std::string encode_restart_result_at(const RestartResult& v,int depth){detail::Reader r{""};if(depth<0||depth>=64)r.refuse("depth_exceeded");std::string out;detail::enc_restart_result(out,v,depth);std::size_t n=0;decode_restart_result_at(out,depth,64,n);return out;}
+}  // namespace detail
+inline std::string encode_restart_result(const RestartResult& v){return detail::encode_restart_result_at(v,0)+"\n";}
+inline RestartResult decode_restart_result(std::string_view in){std::size_t n=0;auto v=detail::decode_restart_result_at(in,0,64,n);detail::Reader r{in};r.pos=n;r.skip_ws();if(r.pos!=in.size())r.refuse("trailing_bytes");return v;}
+
+namespace detail {
+inline DeletePartialResult decode_delete_partial_result_at(std::string_view in,int depth,int limit,std::size_t& consumed){detail::Reader r{in};if(depth<0||limit<1)r.refuse("depth_exceeded");r.depth=depth;r.limit=limit<64?limit:64;r.skip_ws();auto v=detail::decode_delete_partial_result(r);consumed=r.pos;return v;}
+inline std::string encode_delete_partial_result_at(const DeletePartialResult& v,int depth){detail::Reader r{""};if(depth<0||depth>=64)r.refuse("depth_exceeded");std::string out;detail::enc_delete_partial_result(out,v,depth);std::size_t n=0;decode_delete_partial_result_at(out,depth,64,n);return out;}
+}  // namespace detail
+inline std::string encode_delete_partial_result(const DeletePartialResult& v){return detail::encode_delete_partial_result_at(v,0)+"\n";}
+inline DeletePartialResult decode_delete_partial_result(std::string_view in){std::size_t n=0;auto v=detail::decode_delete_partial_result_at(in,0,64,n);detail::Reader r{in};r.pos=n;r.skip_ws();if(r.pos!=in.size())r.refuse("trailing_bytes");return v;}
 
 inline std::string encode(const DownloadPage& v){return encode_download_page(v);}
 

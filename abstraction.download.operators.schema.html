@@ -13,7 +13,7 @@
 <h1>Schema</h1>
 <p class="lead">Use this reference to inspect fields, methods, accepted values and failure outcomes. For setup and working examples, start with the <a href="reference.html">API guide</a>.</p>
 <p>Definition: <code>abstraction.download.operators</code></p>
-<nav aria-label="Schema sections" class="meta"><a href="#service-DownloadOperator">DownloadOperator</a> · <a href="#types">Types</a> · <a href="#structs">Fields</a> · <a href="#constants">Constants</a> · <a href="#encoding">Encoding</a> · <a href="#refusals">Refusals</a></nav>
+<nav aria-label="Schema sections" class="meta"><a href="#service-DownloadOperator">DownloadOperator</a> · <a href="#types">Types</a> · <a href="#structs">Fields</a> · <a href="#enums">Enumerations</a> · <a href="#constants">Constants</a> · <a href="#encoding">Encoding</a> · <a href="#refusals">Refusals</a></nav>
 <h2 id="service-DownloadOperator">Service <code>DownloadOperator</code> <span class="tag">[DEF-S1]</span></h2>
 <p>The person&#39;s account-wide view of downloads and their raise, on the job provider endpoint. Every call asks the configured rights decision, with no cached permit; with none every call is forbidden, and a decision that cannot be obtained is unavailable and reads or changes nothing (DL-O1).</p>
 <p>Wire identity: <code>abstraction.download/operator@1</code></p>
@@ -26,6 +26,14 @@
 </ul>
 <p>Raise every unfinished download in the unit holding this id to interactive, outside its application&#39;s limit of four interactive jobs (DL-R52), as the Panel&#39;s Download now does. The id follows CancelOperation&#39;s rules, and the raise reaches what PauseOperation reaches. It leaves intent unchanged and cannot be lowered. Unsupported: the unit holds no unfinished download. Each call is gated by abstraction.download/schedule.raise on resource abstraction.download/operator@1 before any record is read (DL-O3). An earlier runtime serves no abstraction.download/operator@1: resolution finds no provider, or its endpoint answers unknown_service.</p>
 <h3><code>RaiseOperation</code></h3><p><code>request-response</code> <code>acceptance.OperatorIntent</code> · idempotent</p><ul>
+<li>Argument 1: <code>string</code> <code>operation_id</code> (required; length 1..256 UTF-8 bytes; pattern no_control; refusal <code>bad_value</code>, including zero/false/empty)</li>
+</ul>
+<p>Start the unit&#39;s cancelled or failed downloads again as new jobs in the same owner&#39;s scope, each continuing from the proven bytes its predecessor kept. The unit is reached under CancelOperation&#39;s id rules. Each successor records abstraction.download/restarted@1 naming the job it continues. Its sources are tried in the order any download&#39;s are, the person&#39;s download archive first. A cancelled download starts again only through this call. Gated by abstraction.download/operation.restart on resource abstraction.download/operator@1 before any record is read (DL-O5).</p>
+<h3><code>RestartOperation</code></h3><p><code>request-response</code> <code>RestartResult</code></p><ul>
+<li>Argument 1: <code>string</code> <code>operation_id</code> (required; length 1..256 UTF-8 bytes; pattern no_control; refusal <code>bad_value</code>, including zero/false/empty)</li>
+</ul>
+<p>Delete the bytes and checkpoints the unit&#39;s ended downloads keep in OA&#39;s work folder. A partial beside an application&#39;s own destination is the application&#39;s and stays. A later RestartOperation starts from the archive or from zero. Gated by abstraction.download/partial.delete on resource abstraction.download/operator@1 before any record is read (DL-O7).</p>
+<h3><code>DeletePartial</code></h3><p><code>request-response</code> <code>DeletePartialResult</code></p><ul>
 <li>Argument 1: <code>string</code> <code>operation_id</code> (required; length 1..256 UTF-8 bytes; pattern no_control; refusal <code>bad_value</code>, including zero/false/empty)</li>
 </ul>
 <h2 id="encoding">Encoding <span class="tag">[DEF-E1]</span></h2>
@@ -45,7 +53,7 @@
 <div class="wrap"><table>
 <thead><tr><th>kind</th><th>types</th></tr></thead>
 <tbody>
-<tr><td>built in</td><td><code>acceptance.InventoryOutcome</code> <code>acceptance.WorkState</code> <code>bool</code> <code>i64</code> <code>string</code></td></tr>
+<tr><td>built in</td><td><code>DeletePartialOutcome</code> <code>RestartOutcome</code> <code>acceptance.InventoryOutcome</code> <code>acceptance.WorkState</code> <code>bool</code> <code>i64</code> <code>string</code></td></tr>
 <tr><td>declared below</td><td><code>acceptance.WorkFailure</code> <code>acceptance.WorkProgress</code></td></tr>
 <tr><td>repeated record <span class="tag">[DEF-A9]</span></td><td><code>list&lt;DownloadRow&gt;</code></td></tr>
 </tbody></table></div>
@@ -83,6 +91,8 @@
 <tr><td>18</td><td><code>refusal</code></td><td><code>string</code></td><td>optional · omitted when zero; length ..32 UTF-8 bytes; refusal <code>bad_value</code></td><td>—</td></tr>
 <tr><td>19</td><td><code>updated_at</code></td><td><code>timestamp</code></td><td>optional · omitted when zero</td><td>—</td></tr>
 <tr><td>20</td><td><code>digest</code></td><td><code>string</code></td><td>optional · omitted when zero; length ..135 UTF-8 bytes; pattern ascii_lower_token; refusal <code>bad_value</code></td><td>—</td></tr>
+<tr><td>21</td><td><code>partial_bytes</code></td><td><code>i64</code></td><td>optional · omitted when zero; range 0..9223372036854775807; refusal <code>bad_value</code></td><td>—</td></tr>
+<tr><td>22</td><td><code>source</code></td><td><code>string</code></td><td>optional · omitted when zero; length ..16 UTF-8 bytes; refusal <code>bad_value</code></td><td>—</td></tr>
 </tbody></table></div>
 <h3 id="struct-DownloadPage"><code>DownloadPage</code></h3>
 <p class="meta">the document <span class="tag">[DEF-A1]</span> · unknown fields <code>refuse</code></p>
@@ -94,12 +104,66 @@
 <tr><td>3</td><td><code>next</code></td><td><code>string</code></td><td>required; length ..128 UTF-8 bytes; refusal <code>bad_value</code></td><td>—</td></tr>
 <tr><td>4</td><td><code>complete</code></td><td><code>bool</code></td><td>required</td><td>—</td></tr>
 </tbody></table></div>
+<h3 id="struct-RestartResult"><code>RestartResult</code></h3>
+<p class="meta">unknown fields <code>refuse</code></p>
+<div class="wrap"><table>
+<thead><tr><th>id</th><th>field</th><th>type</th><th>presence</th><th>named elsewhere</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>outcome</code></td><td><code>RestartOutcome</code></td><td>required</td><td>—</td></tr>
+<tr><td>2</td><td><code>operation</code></td><td><code>acceptance.OperationRef</code></td><td>optional · omitted when absent; length 1..256 UTF-8 bytes; pattern no_control; refusal <code>bad_value</code></td><td>—</td></tr>
+<tr><td>3</td><td><code>kept_bytes</code></td><td><code>i64</code></td><td>optional · omitted when zero; range 0..9223372036854775807; refusal <code>bad_value</code></td><td>—</td></tr>
+<tr><td>4</td><td><code>reason</code></td><td><code>string</code></td><td>optional · omitted when zero; length ..200 UTF-8 bytes; pattern no_control; refusal <code>bad_value</code></td><td>—</td></tr>
+</tbody></table></div>
+<h3 id="struct-DeletePartialResult"><code>DeletePartialResult</code></h3>
+<p class="meta">unknown fields <code>refuse</code></p>
+<div class="wrap"><table>
+<thead><tr><th>id</th><th>field</th><th>type</th><th>presence</th><th>named elsewhere</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>outcome</code></td><td><code>DeletePartialOutcome</code></td><td>required</td><td>—</td></tr>
+<tr><td>2</td><td><code>freed</code></td><td><code>i64</code></td><td>optional · omitted when zero; range 0..9223372036854775807; refusal <code>bad_value</code></td><td>—</td></tr>
+<tr><td>3</td><td><code>reason</code></td><td><code>string</code></td><td>optional · omitted when zero; length ..200 UTF-8 bytes; pattern no_control; refusal <code>bad_value</code></td><td>—</td></tr>
+</tbody></table></div>
+<h2 id="enums">Enumerations <span class="tag">[DEF-T5]</span></h2>
+<p>Enum fields carry JSON strings containing exact member wire spellings, never numeric IDs. Unknown names are preserved with grant and refused as bad_enum with refuse on read and write. Optional absent fields preserve presence separately from an empty string.</p>
+<p class="meta">An enumeration is a closed vocabulary of wire names, and each one says on its own what a reader does with a member it has never heard of <span class="tag">[DEF-A5]</span>.</p>
+<h3 id="enum-RestartOutcome"><code>RestartOutcome</code></h3>
+<p class="meta">a member this reader does not know is <code>grant</code></p>
+<div class="wrap"><table>
+<thead><tr><th>id</th><th>member</th><th>wire</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>restarted</code></td><td><code>restarted</code></td></tr>
+<tr><td>2</td><td><code>unfinished</code></td><td><code>unfinished</code></td></tr>
+<tr><td>3</td><td><code>complete</code></td><td><code>complete</code></td></tr>
+<tr><td>4</td><td><code>unsupported</code></td><td><code>unsupported</code></td></tr>
+<tr><td>5</td><td><code>invalid</code></td><td><code>invalid</code></td></tr>
+<tr><td>6</td><td><code>unknown</code></td><td><code>unknown</code></td></tr>
+<tr><td>7</td><td><code>forbidden</code></td><td><code>forbidden</code></td></tr>
+<tr><td>8</td><td><code>unavailable</code></td><td><code>unavailable</code></td></tr>
+<tr><td>9</td><td><code>app_removed</code></td><td><code>app_removed</code></td></tr>
+<tr><td>10</td><td><code>not_permitted</code></td><td><code>not_permitted</code></td></tr>
+</tbody></table></div>
+<h3 id="enum-DeletePartialOutcome"><code>DeletePartialOutcome</code></h3>
+<p class="meta">a member this reader does not know is <code>grant</code></p>
+<div class="wrap"><table>
+<thead><tr><th>id</th><th>member</th><th>wire</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>deleted</code></td><td><code>deleted</code></td></tr>
+<tr><td>2</td><td><code>nothing_kept</code></td><td><code>nothing_kept</code></td></tr>
+<tr><td>3</td><td><code>unfinished</code></td><td><code>unfinished</code></td></tr>
+<tr><td>4</td><td><code>in_use</code></td><td><code>in_use</code></td></tr>
+<tr><td>5</td><td><code>unsupported</code></td><td><code>unsupported</code></td></tr>
+<tr><td>6</td><td><code>invalid</code></td><td><code>invalid</code></td></tr>
+<tr><td>7</td><td><code>unknown</code></td><td><code>unknown</code></td></tr>
+<tr><td>8</td><td><code>forbidden</code></td><td><code>forbidden</code></td></tr>
+<tr><td>9</td><td><code>unavailable</code></td><td><code>unavailable</code></td></tr>
+</tbody></table></div>
 <h2 id="constants">Constants <span class="tag">[DEF-A6]</span></h2>
 <div class="wrap"><table>
 <thead><tr><th>name</th><th>type</th><th>value</th></tr></thead>
 <tbody>
-<tr><td><code>resource_actions</code></td><td><code>list&lt;string&gt;</code></td><td><code>abstraction.download/operator.read, abstraction.download/schedule.raise</code></td></tr>
-<tr><td><code>raise_extensions</code></td><td><code>list&lt;string&gt;</code></td><td><code>abstraction.download/raised@1</code></td></tr>
+<tr><td><code>resource_actions</code></td><td><code>list&lt;string&gt;</code></td><td><code>abstraction.download/operator.read, abstraction.download/schedule.raise, abstraction.download/operation.restart, abstraction.download/partial.delete</code></td></tr>
+<tr><td><code>raise_extensions</code></td><td><code>list&lt;string&gt;</code></td><td><code>abstraction.download/raised@1, abstraction.download/restarted@1</code></td></tr>
+<tr><td><code>source_words</code></td><td><code>list&lt;string&gt;</code></td><td><code>archive, this_pc, internet, mixed</code></td></tr>
 <tr><td><code>refusal_rules</code></td><td><code>list&lt;string&gt;</code></td><td><code>scheme, credential, redirect, address, local_network, refused_host</code></td></tr>
 </tbody></table></div>
 <h2 id="refusals">Refusal words <span class="tag">[DEF-R1]</span></h2>

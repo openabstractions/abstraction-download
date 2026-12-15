@@ -103,9 +103,14 @@ func TestWriteBackResumesWhenASlowFolderAnswers(t *testing.T) {
 		archiveFolderSlow.Store(false)
 	})
 	release := make(chan struct{})
+	// entered closes once the probe's stat runs. The probe starts it on its
+	// own goroutine and stops waiting after probeTimeout, which can pass
+	// before that goroutine is scheduled at all.
+	entered := make(chan struct{})
 	var held atomic.Bool
 	folderStat = func(path string) (os.FileInfo, error) {
 		if held.CompareAndSwap(false, true) {
+			close(entered)
 			<-release
 		}
 		return os.Stat(path)
@@ -125,7 +130,12 @@ func TestWriteBackResumesWhenASlowFolderAnswers(t *testing.T) {
 	w := wantOf(body)
 	entry := mustEntry(t, folder, w.SHA256)
 	Keep(putNamed(t, t.TempDir(), "download.bin", body), w.SHA256)
-	if _, err := os.Lstat(entry); !errors.Is(err, os.ErrNotExist) || !held.Load() {
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("the write-back never probed the folder")
+	}
+	if _, err := os.Lstat(entry); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("the slow folder did not stop the copy: %v", err)
 	}
 	if n := queueLen(t); n != 1 {

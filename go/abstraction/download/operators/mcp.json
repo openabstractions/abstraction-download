@@ -13,6 +13,20 @@
       "idempotency_key": "",
       "method": "RaiseOperation",
       "trait": "idempotent"
+    },
+    {
+      "class": "effect",
+      "contract": "abstraction.download/operator@1",
+      "idempotency_key": "",
+      "method": "RestartOperation",
+      "trait": ""
+    },
+    {
+      "class": "effect",
+      "contract": "abstraction.download/operator@1",
+      "idempotency_key": "",
+      "method": "DeletePartial",
+      "trait": ""
     }
   ]
 }

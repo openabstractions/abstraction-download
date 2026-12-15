@@ -655,10 +655,10 @@ func probeWithin(ctx context.Context, stat func(string) (os.FileInfo, error), pa
 	case <-ctx.Done():
 	}
 	awaitFolderAnswer()
-	go func() {
+	goBackground(func() {
 		<-done
 		folderAnswered()
-	}()
+	})
 	return nil, errSlow
 }
 
@@ -1491,7 +1491,7 @@ func resumeWrites() bool {
 	w.running = true
 	w.mu.Unlock()
 	if writeAsync {
-		go w.run()
+		goBackground(w.run)
 		return false
 	}
 	w.run()
@@ -1575,12 +1575,49 @@ func resumeWriteBack() {
 	w.running = true
 	w.mu.Unlock()
 	settled := resumedAfterRead
-	go func() {
+	goBackground(func() {
 		w.run()
 		if settled != nil {
 			settled()
 		}
+	})
+}
+
+// background counts the archive's goroutines that outlive the call that
+// started them: write-back runs and the late answers of folder probes.
+var background = struct {
+	sync.Mutex
+	n    int
+	idle sync.Cond
+}{}
+
+func init() { background.idle.L = &background.Mutex }
+
+// goBackground runs f on its own goroutine and counts it in background.
+func goBackground(f func()) {
+	background.Lock()
+	background.n++
+	background.Unlock()
+	go func() {
+		defer func() {
+			background.Lock()
+			background.n--
+			if background.n == 0 {
+				background.idle.Broadcast()
+			}
+			background.Unlock()
+		}()
+		f()
 	}()
+}
+
+// settleBackground returns once no goroutine goBackground started runs.
+func settleBackground() {
+	background.Lock()
+	for background.n > 0 {
+		background.idle.Wait()
+	}
+	background.Unlock()
 }
 
 // resumedAfterRead lets tests see a resumed writer settle when the

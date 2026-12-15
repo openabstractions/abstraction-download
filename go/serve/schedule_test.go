@@ -30,6 +30,8 @@ type served struct {
 	at   time.Time
 	path string
 	n    int
+	// from is where a request's Range starts.
+	from int
 }
 
 // line is an origin whose every response shares one throttled line, as the
@@ -47,6 +49,47 @@ type line struct {
 	chunks   []served
 	requests []served
 	refused  time.Time
+	// hold, when set, stops each response of its path at a byte offset until
+	// the test releases it.
+	hold *lineHold
+	// heldAtStart stops each response of its paths before the first byte
+	// until the test releases it.
+	heldAtStart map[string]*lineHold
+}
+
+// lineHold stops a path's responses at offset. A held response whose client
+// goes away closes dropped; release lets every response past offset.
+type lineHold struct {
+	path        string
+	offset      int
+	reached     chan struct{}
+	dropped     chan struct{}
+	release     chan struct{}
+	reachOnce   sync.Once
+	dropOnce    sync.Once
+	releaseOnce sync.Once
+}
+
+func newLineHold(path string, offset int) *lineHold {
+	return &lineHold{path: path, offset: offset, reached: make(chan struct{}), dropped: make(chan struct{}), release: make(chan struct{})}
+}
+
+func (h *lineHold) open() { h.releaseOnce.Do(func() { close(h.release) }) }
+
+// wait holds a response that has reached the offset. It reports false when
+// the client went away first.
+func (h *lineHold) wait(r *http.Request, at int) bool {
+	if h == nil || r.URL.Path != h.path || at < h.offset {
+		return true
+	}
+	h.reachOnce.Do(func() { close(h.reached) })
+	select {
+	case <-h.release:
+		return true
+	case <-r.Context().Done():
+		h.dropOnce.Do(func() { close(h.dropped) })
+		return false
+	}
 }
 
 // lineCatchUp is how far behind its schedule a busy line may fall and still
@@ -89,6 +132,9 @@ func (l *line) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if spec, ok := strings.CutPrefix(r.Header.Get("Range"), "bytes="); ok {
 		first, last, _ := strings.Cut(spec, "-")
 		from, _ = strconv.Atoi(first)
+		l.mu.Lock()
+		l.requests[len(l.requests)-1].from = from
+		l.mu.Unlock()
 		if last != "" {
 			n, _ := strconv.Atoi(last)
 			end = min(n+1, len(body))
@@ -110,8 +156,17 @@ func (l *line) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		l.sending--
 		l.mu.Unlock()
 	}()
+	if !l.heldAtStart[r.URL.Path].wait(r, from) {
+		return
+	}
 	for at := from; at < end; {
 		n := min(end-at, 32<<10)
+		if l.hold != nil && at < l.hold.offset {
+			n = min(n, l.hold.offset-at)
+		}
+		if !l.hold.wait(r, at) {
+			return
+		}
 		l.take(n)
 		written, err := w.Write(body[at : at+n])
 		l.mu.Lock()
@@ -344,4 +399,17 @@ func TestHTTPExecutionInteractiveTakesTheLineFromBackground(t *testing.T) {
 		t.Fatalf("the background download fetched %d bytes again after its pause", extra)
 	}
 	t.Logf("interactive: %.0f%% of the line in its second second", 100*float64(got)/rate)
+}
+
+// waitHeld waits until the held path has reached its offset.
+func waitHeld(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	waitFor(t, what, testWait(t), func() bool {
+		select {
+		case <-ch:
+			return true
+		default:
+			return false
+		}
+	})
 }

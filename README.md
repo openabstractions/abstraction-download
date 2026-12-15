@@ -421,7 +421,9 @@ This reference records compiled receiving support; RIGHTS.json names the compila
 
 | Action | Resource profile | Owning operations | First-use targets | Compiled receiver |
 |---|---|---|---|---|
+| `abstraction.download/operation.restart` | `abstraction.rights/legacy-exact-string@1` | `abstraction.download/operator@1#RestartOperation` | Legacy `exact` | served in compiled context |
 | `abstraction.download/operator.read` | `abstraction.rights/legacy-exact-string@1` | `abstraction.download/operator@1#ListDownloads` | `none` | served in compiled context |
+| `abstraction.download/partial.delete` | `abstraction.rights/legacy-exact-string@1` | `abstraction.download/operator@1#DeletePartial` | `none` | served in compiled context |
 | `abstraction.download/schedule.raise` | `abstraction.rights/legacy-exact-string@1` | `abstraction.download/operator@1#RaiseOperation` | `none` | served in compiled context |
 
 <!-- END GENERATED PERMISSION DEFINITIONS -->

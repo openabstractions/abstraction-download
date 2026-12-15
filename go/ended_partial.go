@@ -15,6 +15,9 @@ import (
 // its own yet. The bytes stay in the job store's work folder; the earlier
 // record keeps its own name and this job gets a link to them.
 func (r *Runner) adoptEndedPartial(ctx context.Context, rec *job.Record, spec Spec, epoch int64, partial string) error {
+	if handled, err := r.adoptRestarted(ctx, rec, spec, epoch, partial); handled {
+		return err
+	}
 	if spec.Artifact.Digest == "" || spec.ArchiveOnly || !managedSink(rec, spec) {
 		return nil
 	}

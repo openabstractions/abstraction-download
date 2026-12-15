@@ -159,16 +159,25 @@ func TestPoolAheadCountStaysWithTheOperator(t *testing.T) {
 // log line (DL-O3, DL-R52).
 func TestRaiseLiftsPastTheAppsFour(t *testing.T) {
 	bodies := map[string][]byte{"/b1": testBody(8 << 20), "/a5": testBody(1 << 20)}
-	// A's four end one after another, so each frees one slot at its own time.
-	// The origin sees a job start at its first request, and a job's start
-	// takes a loaded machine a second of record writes and fsyncs. The second
-	// slot frees about three seconds after the first, so the raised job's
-	// request arrives before app B's can.
 	for i := 1; i <= 4; i++ {
 		bodies[fmt.Sprintf("/a%d", i)] = testBody(i<<22 + i)
 	}
-	line := &line{rate: 4 << 20, bodies: bodies}
+	// A's second to fourth wait at their first byte, so a1's end frees the
+	// one slot the scheduler gives: the raised a5 takes it, and app B's
+	// waiting download starts only once a5 is done. The order holds however
+	// slowly a loaded machine starts each job.
+	held := map[string]*lineHold{}
+	for i := 2; i <= 4; i++ {
+		path := fmt.Sprintf("/a%d", i)
+		held[path] = newLineHold(path, 0)
+	}
+	line := &line{rate: 4 << 20, bodies: bodies, heldAtStart: held}
 	server := origin(t, line)
+	t.Cleanup(func() {
+		for _, h := range held {
+			h.open()
+		}
+	})
 	raises := &download.Raises{Path: filepath.Join(t.TempDir(), download.RaisesName)}
 	logged := &lines{}
 	p, _, root := waitingServiceRoot(t, "raise-owner", func(r *download.Runner) { r.Workers = 4 }, HTTPExecution{Raises: raises, OnError: logged.add})
@@ -214,7 +223,10 @@ func TestRaiseLiftsPastTheAppsFour(t *testing.T) {
 		return time.Time{}
 	}
 	if b1 := first("/b1"); !b1.IsZero() && b1.Before(first("/a5")) {
-		t.Fatalf("app B's waiting download started %s before the raised one", first("/a5").Sub(b1))
+		t.Fatalf("app B's waiting download took the free slot %s before the raised one", first("/a5").Sub(b1))
+	}
+	for _, h := range held {
+		h.open()
 	}
 	waitFor(t, "the record to carry the raise", 20*time.Second, func() bool {
 		return download.Raised(record(t, root, a5)) && !(&download.Raises{Path: raises.Path}).Has(a5)
